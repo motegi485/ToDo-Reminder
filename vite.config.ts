@@ -83,6 +83,10 @@ export default defineConfig({
         '.dev.vars.*',
         '**/.wrangler/**',
         'backup-*.sql',
+        // Private の内部文書（別リポジトリ、Git 管理外）と作業用ディレクトリ。
+        // dev:lan で LAN へ公開したときに読ませない。
+        '**/project_knowledge/**',
+        '**/_codexReview/**',
       ],
     },
   },
