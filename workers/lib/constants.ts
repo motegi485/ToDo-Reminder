@@ -2,7 +2,7 @@
 //
 // **`src/lib/constants.ts` の CONSTANTS と値を合わせること。** 両者は別プロセスで
 // 別の tsconfig（tsconfig.json / tsconfig.workers.json）に属し、workers/ からは
-// パスエイリアス `@/` が使えないため import で共有できない（CLAUDE.md 参照）。
+// パスエイリアス `@/` が使えないため import で共有できない（project_knowledge/architecture/invariants.md I-9）。
 // やむを得ず二重管理しているので、片方を変えたらもう片方も必ず変える。
 //
 // 対応表:
