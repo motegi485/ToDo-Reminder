@@ -23,7 +23,6 @@ export const CONSTANTS = {
   SUBTASKS_MAX_BYTES: 6144,
   REMINDER_MIN_OFFSET_MIN: 5,
   REMINDER_MIN_LEAD_TIME_MIN: 5,
-  CLEANUP_RETENTION_DAYS: 365,
   // 完了したタスクを残す日数と、削除を始める日時（これより前は何も消さない）。
   // **workers/lib/constants.ts の LIMITS の同名の値と同値に保つこと。**
   // 開始日はいまは仮の日付。本番への反映日が決まったら、反映日 + 30 日に 2 か所とも差し替える。
