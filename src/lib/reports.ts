@@ -24,7 +24,17 @@ export async function getWeeklyCompletionRate(now: Date = new Date()): Promise<W
   const tasks = await db.tasks.where('updated_at').above(weekStart).toArray();
   // メモとプロジェクトの印は達成率の対象外。どちらも完了しないので、数えると分母だけが増えて
   // 「メモを足しただけで達成率が下がる」ことになる。
-  const inWeek = tasks.filter((t) => t.status !== 'deleted' && isTask(t));
+  //
+  // 完了済みの行は「今週完了したもの」だけを数える。`updated_at` は完了の後でも進む
+  // （アーカイブ、プロジェクト名の変更、プロジェクトの削除で「その他」へ移す）ので、それだけで
+  // 数えると、何週間も前の完了が今週の達成に入る。`completed_at` の無い行（この列より前に
+  // 完了した行）は、従来どおり `updated_at` で見る。
+  const inWeek = tasks.filter(
+    (t) =>
+      t.status !== 'deleted' &&
+      isTask(t) &&
+      (t.status !== 'completed' || (t.completed_at ?? t.updated_at) > weekStart),
+  );
   // 今週中に完了した繰り返しタスク（復活して active に戻っていても完了扱いにする）。
   // 完了ログは全タスク分あるが、ここは繰り返しの復活を拾い直すためだけの補正なので
   // recurrence_rule で絞る（非繰り返しは status === 'completed' で足りる）。

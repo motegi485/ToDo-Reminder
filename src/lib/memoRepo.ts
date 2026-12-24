@@ -86,7 +86,9 @@ export async function updateMemo(id: string, input: MemoInput): Promise<Task | n
   let memo: Task | null = null;
   await db.transaction('rw', db.tasks, async () => {
     const existing = await db.tasks.get(id);
-    if (!existing) return;
+    // 削除済みの行には保存しない（updateTask と同じ。呼び出し側には null を返す）。
+    // 保存すると、別の端末の削除を受け取った後でも「更新しました」と出て、行は削除済みのまま残る。
+    if (!existing || existing.status === 'deleted') return;
     memo = buildMemo(input, existing);
     await db.tasks.put(memo);
     await ensureProjectMark(memo.project_name);

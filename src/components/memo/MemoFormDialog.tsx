@@ -101,7 +101,11 @@ export function MemoFormDialog({ open, onClose, editing, initialProject, onEntit
         color: values.color,
       };
       if (editing) {
-        await updateMemo(editing.id, payload);
+        // null = 行が無いか削除済み。入力を失わないよう、フォームは閉じない。
+        if ((await updateMemo(editing.id, payload)) === null) {
+          showToast('このメモは削除されています', 'warn');
+          return;
+        }
         showToast('メモを更新しました', 'success');
       } else {
         await createMemo(payload);
