@@ -28,6 +28,10 @@ interface TaskRow {
   // タスク内のチェックリスト。recurrence_rule と同じく JSON 文字列として保存する。
   // サーバーは中身を解釈せず、配列であることと長さだけ見て素通しする。
   subtasks: string | null;
+  // 最後に完了にした時刻と、アーカイブした時刻（ms、端末の時計）。
+  // サーバーは組み合わせの意味を解釈せず、型と範囲だけ見て素通しする。
+  completed_at: number | null;
+  archived_at: number | null;
 }
 
 export interface TaskPayload extends Omit<TaskRow, 'recurrence_rule' | 'subtasks'> {
@@ -82,6 +86,8 @@ const COLUMN_KIND: Record<Exclude<keyof TaskRow, 'id'>, 'required' | 'optional'>
   memo_type: 'optional',
   memo_value: 'optional',
   subtasks: 'optional',
+  completed_at: 'optional',
+  archived_at: 'optional',
 };
 
 type DataColumn = Exclude<keyof TaskRow, 'id'>;
@@ -123,6 +129,8 @@ function payloadToRow(task: TaskPayload): UpsertRow {
     memo_type: task.memo_type ?? null,
     memo_value: task.memo_value ?? null,
     subtasks: task.subtasks != null ? JSON.stringify(task.subtasks) : null,
+    completed_at: task.completed_at ?? null,
+    archived_at: task.archived_at ?? null,
   };
   // 省略された列も row では null にしておく（新規行の INSERT ではそれが正しい値）。
   // 既存行を更新するときだけ、下の present を見て SET から外す。
@@ -161,6 +169,8 @@ export function rowToPayload(row: Record<string, unknown>): TaskPayload {
     // クライアントは受け取った値をそのまま Dexie へ入れる（sync.ts は正規化しない）ので、
     // recurrence_rule と同じくここでオブジェクトへ戻して返す。
     subtasks: row.subtasks != null ? JSON.parse(row.subtasks as string) : null,
+    completed_at: (row.completed_at as number | null) ?? null,
+    archived_at: (row.archived_at as number | null) ?? null,
   };
 }
 
@@ -208,6 +218,8 @@ function isValidPayload(t: TaskPayload, nowMs: number): boolean {
   const maxTime = nowMs + LIMITS.CLOCK_SKEW_TOLERANCE_MS;
   if (!isNullableNumber(t.created_at, 0, maxTime) || t.created_at == null) return false;
   if (!isNullableNumber(t.updated_at, 0, maxTime) || t.updated_at == null) return false;
+  if (!isNullableNumber(t.completed_at, 0, maxTime)) return false;
+  if (!isNullableNumber(t.archived_at, 0, maxTime)) return false;
 
   if (!isNullableNumber(t.current_value) || !isNullableNumber(t.target_value)) return false;
   if (!isNullableNumber(t.sort_order)) return false;

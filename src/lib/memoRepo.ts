@@ -36,6 +36,8 @@ function buildMemo(input: MemoInput, base?: Task): Task {
     // この版が知らない列を落とさない（`buildTask` と同じ理由。[I-17] を参照）。
     // 既知の列はこの下で全て明示的に上書きするので、メモ行の不変条件は変わらない。
     ...base,
+    // 新規の行は明示的に null。編集では ...base の値（キーが無ければ無いまま）を残す。
+    ...(base ? null : { completed_at: null, archived_at: null }),
     id: base?.id ?? generateId(),
     sync_code: base?.sync_code ?? syncCode(),
     title: input.title.trim(),

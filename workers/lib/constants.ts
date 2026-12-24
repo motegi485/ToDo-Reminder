@@ -10,6 +10,8 @@
 //   PROJECT_NAME_MAX_LENGTH <-> CONSTANTS.PROJECT_NAME_MAX_LENGTH
 //   MEMO_VALUE_MAX_LENGTH   <-> CONSTANTS.MEMO_VALUE_MAX_LENGTH
 //   SUBTASKS_MAX_BYTES      <-> CONSTANTS.SUBTASKS_MAX_BYTES
+//   COMPLETED_RETENTION_DAYS <-> CONSTANTS.COMPLETED_RETENTION_DAYS
+//   COMPLETED_PURGE_START_MS <-> CONSTANTS.COMPLETED_PURGE_START_MS
 export const LIMITS = {
   /** タスク名。クライアントは入力欄の maxLength でも同値を強制する。 */
   TITLE_MAX_LENGTH: 200,
@@ -43,6 +45,15 @@ export const LIMITS = {
    * 状態が作れてしまう（I-9）。サーバーは中身を解釈せず、配列であることと長さだけ見る。
    */
   SUBTASKS_MAX_BYTES: 6144,
+
+  /** 完了したタスクを残す日数。過ぎた行は日次の掃除で消す（繰り返し・アーカイブは除く）。 */
+  COMPLETED_RETENTION_DAYS: 30,
+  /**
+   * 完了済みの削除を始める日時。これより前は何も消さない。
+   * **いまは仮の日付。** 本番への反映日が決まったら、反映日 + 30 日に差し替える。
+   * `src/lib/constants.ts` と 2 か所を同じ値にする。
+   */
+  COMPLETED_PURGE_START_MS: Date.UTC(2099, 0, 1),
 
   /**
    * 1 リクエストで受け付けるタスク件数。`chunk.ts` の CHUNK_SIZE と同値にする。

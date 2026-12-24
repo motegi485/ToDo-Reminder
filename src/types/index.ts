@@ -92,6 +92,13 @@ export interface Task {
   // pull は正規化せず db.tasks.put(serverTask) でそのまま入れる（sync.ts）ため、
   // 別バージョンのクライアントが書いた想定外の形がそのまま UI まで届きうる。
   subtasks: Subtask[] | null;
+  // 最後に完了にした時刻（ms、端末の時計）。未完了に戻すときは null。
+  // この列より前に保存された行は undefined になり得るので、読むときは
+  // `completed_at ?? updated_at` で補う。
+  completed_at?: number | null;
+  // アーカイブした時刻。null / undefined = していない。
+  // status が 'active' の行に値が残っていても意味を持たない。
+  archived_at?: number | null;
 }
 
 /**

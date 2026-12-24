@@ -18,6 +18,9 @@ import type { CompletionLog, RecurrenceRule, Subtask, Task, TaskType } from '@/t
 // 手動並べ替えの端（先頭/末尾）へ置くときのマージン、および衝突時リナンバーの等間隔幅。
 const REORDER_STEP = 1000;
 
+// 完了を退けて active へ戻すときに書く値。完了の時刻とアーカイブは残さない。
+const REOPENED = { status: 'active', completed_at: null, archived_at: null } as const;
+
 /** UUID v4 を生成する。memoRepo からも使うため export している。 */
 export function generateId(): string {
   const bytes = new Uint8Array(16);
@@ -99,6 +102,9 @@ function buildTask(input: TaskInput, base?: Task): Task {
     // 頼りきりになる。同期は行オブジェクトをそのまま送るので、他の変更関数のように
     // `{ ...existing }` で組み立てていれば列は勝手に往復する（project_knowledge/modules/sync.md）。
     ...base,
+    // 新規の行は明示的に null。編集では ...base の値を残す。キーが無い既存行に null を
+    // 足さないのは、null が「サーバーの値を消す」の意味になるため（I-17）。
+    ...(base ? null : { completed_at: null, archived_at: null }),
     id: base?.id ?? generateId(),
     sync_code: base?.sync_code ?? syncCode(),
     title: input.title.trim(),
@@ -165,7 +171,8 @@ export async function updateTask(id: string, input: TaskInput): Promise<Task | n
   // 注意: このトランザクション内に非 Dexie の await を足さないこと（途中オートコミットで破損する）。
   await db.transaction('rw', db.tasks, db.completions, async () => {
     const existing = await db.tasks.get(id);
-    if (!existing) return;
+    // 削除済みの行には保存しない（呼び出し側には null を返す）。
+    if (!existing || existing.status === 'deleted') return;
     const task = buildTask(input, existing);
     // 完了済みの定量タスクで、現在値が目標値を下回る編集をした場合は未完了へ戻す
     if (
@@ -175,7 +182,7 @@ export async function updateTask(id: string, input: TaskInput): Promise<Task | n
       task.current_value !== null &&
       task.current_value < task.target_value
     ) {
-      task.status = 'active';
+      Object.assign(task, REOPENED);
     }
     // 同じ理屈をサブタスクにも適用する。完了済みタスクに未完了の手順を足したのなら
     // まだ終わっていない（定量で現在値を目標未満へ編集したときと対称）。
@@ -184,7 +191,7 @@ export async function updateTask(id: string, input: TaskInput): Promise<Task | n
       task.type === 'simple' &&
       normalizeSubtasks(task.subtasks)?.some((s) => !s.done)
     ) {
-      task.status = 'active';
+      Object.assign(task, REOPENED);
     }
     await db.tasks.put(task);
     // 編集によって完了が退いたのなら、完了ログも対にして取り下げる。ここを抜かすと
@@ -420,7 +427,14 @@ function newCompletionLog(task: Task, completedAt: number): CompletionLog {
  * 親の内部状態であり達成の単位ではないため、completions には現れない）。
  */
 async function markCompleted(task: Task, now: number): Promise<Task> {
-  const completed: Task = { ...task, status: 'completed', updated_at: now };
+  const completed: Task = {
+    ...task,
+    status: 'completed',
+    completed_at: now,
+    // 旧版が残した値があっても、完了し直したらアーカイブではない。
+    archived_at: null,
+    updated_at: now,
+  };
   await db.tasks.put(completed);
   // 繰り返し・非繰り返しを問わず完了をログへ残す（レポート用）。タスク行の updated_at では
   // 代用できない: 繰り返しは復活で completed が消え、非繰り返しは完了後の編集で日付が動く。
@@ -430,12 +444,73 @@ async function markCompleted(task: Task, now: number): Promise<Task> {
 
 export async function completeTask(id: string): Promise<Task> {
   let result: Task = null as unknown as Task;
+  let changed = false;
   await db.transaction('rw', db.tasks, db.completions, async () => {
     const existing = await db.tasks.get(id);
     if (!existing) throw new Error(`Task ${id} not found`);
+    // 完了済み・削除済みには何もしない（二重の完了ログと、削除した行の復活を防ぐ）。
+    if (existing.status !== 'active') {
+      result = existing;
+      return;
+    }
     result = await markCompleted(existing, Date.now());
+    changed = true;
   });
-  scheduleSync();
+  if (changed) scheduleSync();
+  return result;
+}
+
+/**
+ * 完了の「元に戻す」。`before`（完了前の行）の内容へ戻し、`updated_at` だけを現在時刻にする。
+ *
+ * 今の行の `updated_at` が `after`（完了直後の行）と違えば、その後に編集や同期の取り込みが
+ * あったので何もしない。`uncompleteTask` と違い、サブタスクのチェックは完了前のまま残る。
+ */
+export async function undoCompletion(before: Task, after: Task): Promise<Task | null> {
+  // 完了の前後の組でなければ何もしない（違う組を渡されると、過去の完了ログを消してしまう）。
+  if (before.id !== after.id || before.status !== 'active' || after.status !== 'completed') return null;
+  let result: Task | null = null;
+  await db.transaction('rw', db.tasks, db.completions, async () => {
+    const existing = await db.tasks.get(after.id);
+    if (!existing || existing.updated_at !== after.updated_at) return;
+    const task: Task = {
+      ...before,
+      // 完了前の行にキーが無くても null を明示する。省略すると、完了時に送った値が
+      // サーバーに残る（I-17）。
+      completed_at: before.completed_at ?? null,
+      archived_at: before.archived_at ?? null,
+      updated_at: Date.now(),
+    };
+    await db.tasks.put(task);
+    await removeLatestCompletion(after.id);
+    result = task;
+  });
+  if (result) scheduleSync();
+  return result;
+}
+
+/** 完了済みのタスクをアーカイブする（自動削除の対象から外す）。対象外の行には何もしない。 */
+export async function archiveTask(id: string): Promise<Task | null> {
+  return setArchivedAt(id, Date.now());
+}
+
+/** アーカイブを解除する。`updated_at` が進むので、削除の期限はここから数え直しになる。 */
+export async function unarchiveTask(id: string): Promise<Task | null> {
+  return setArchivedAt(id, null);
+}
+
+/** アーカイブできるのは、繰り返しでない完了済みのタスクだけ。 */
+async function setArchivedAt(id: string, archivedAt: number | null): Promise<Task | null> {
+  let result: Task | null = null;
+  await db.transaction('rw', db.tasks, async () => {
+    const existing = await db.tasks.get(id);
+    if (!existing) return;
+    if (existing.status !== 'completed' || existing.recurrence_rule || existing.kind != null) return;
+    const task: Task = { ...existing, archived_at: archivedAt, updated_at: Date.now() };
+    await db.tasks.put(task);
+    result = task;
+  });
+  if (result) scheduleSync();
   return result;
 }
 
@@ -472,7 +547,7 @@ export async function toggleSubtask(taskId: string, subtaskId: string): Promise<
     }
     if (existing.status === 'completed' && isAllSubtasksDone(list) && !isAllSubtasksDone(next)) {
       // 自動完了の取り消し。完了ログも対にして取り下げる（レポートの水増しを防ぐ）。
-      const revived: Task = { ...updated, status: 'active' };
+      const revived: Task = { ...updated, ...REOPENED };
       await db.tasks.put(revived);
       await removeLatestCompletion(taskId);
       result = revived;
@@ -505,7 +580,7 @@ export async function addSubtask(taskId: string, title: string): Promise<Task | 
     const next = [...list, newSubtask(generateId(), trimmed)];
     const task: Task = { ...existing, subtasks: next, updated_at: Date.now() };
     const revived = task.status === 'completed';
-    if (revived) task.status = 'active';
+    if (revived) Object.assign(task, REOPENED);
     await db.tasks.put(task);
     // 完了が退いたなら完了ログも対にして取り下げる（updateTask で手順を足したときと同じ扱い）。
     if (revived) await removeLatestCompletion(taskId);
@@ -616,21 +691,24 @@ export async function restoreSubtask(
  * その 2 件のチェックも消える。承知のうえで「戻す＝最初からやり直す」に寄せている。
  */
 export async function uncompleteTask(id: string): Promise<void> {
+  let changed = false;
   await db.transaction('rw', db.tasks, db.completions, async () => {
     const existing = await db.tasks.get(id);
-    if (!existing) return;
+    // 完了していない行（削除済みを含む）には何もしない。
+    if (!existing || existing.status !== 'completed') return;
     // 壊れた値・別バージョンのクライアントが書いた形をそのまま書き戻さない。
     const list = normalizeSubtasks(existing.subtasks);
     await db.tasks.put({
       ...existing,
-      status: 'active',
+      ...REOPENED,
       subtasks: list === null ? null : list.map((s) => ({ ...s, done: false })),
       updated_at: Date.now(),
     });
     // 完了を取り消したら直近の完了ログも取り消す。
     await removeLatestCompletion(id);
+    changed = true;
   });
-  scheduleSync();
+  if (changed) scheduleSync();
 }
 
 async function removeLatestCompletion(taskId: string): Promise<void> {
@@ -656,7 +734,7 @@ export async function setQuantitativeValue(id: string, value: number): Promise<T
       // カードの直接編集は完了済みでも有効なので、ここが抜けていると
       // 「completed なのに 3 / 10」の行ができ、完了ログも残ったままになる。
       const revived = existing.status === 'completed' && sanitized < existing.target_value;
-      if (revived) task.status = 'active';
+      if (revived) Object.assign(task, REOPENED);
       await db.tasks.put(task);
       // 完了が退いたなら完了ログも対にして取り下げる（project_knowledge/modules/frontend.md の 4 経路のひとつ）。
       if (revived) await removeLatestCompletion(id);
@@ -690,7 +768,7 @@ export async function reviveRecurringTasks(now: number = Date.now()): Promise<nu
       let tzUpdated = false;
 
       if (t.status === 'completed' && isPeriodElapsed(t.updated_at, now, rule.type)) {
-        next.status = 'active';
+        Object.assign(next, REOPENED);
         if (t.type === 'quantitative') next.current_value = 0;
         // サブタスクも周期ごとにやり直す（「毎日やる 3 ステップ」を表現できるように）。
         // 定量の current_value を 0 に戻すのと同じ位置・同じ条件にしてあるので、
