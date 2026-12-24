@@ -3,7 +3,15 @@ import { storage } from '@/lib/storage';
 import { api, ApiError } from '@/lib/api';
 import { subscribePush } from '@/lib/notifyClient';
 import { showToast } from '@/components/ui/Toast';
-import { confirmedVersions, idsToPurge, isConfirmed, missingFromServer } from '@/lib/reconcile';
+import {
+  changedDuringSwitch,
+  confirmedVersions,
+  idsToPurge,
+  isConfirmed,
+  isUnchangedSince,
+  missingFromServer,
+  notStored,
+} from '@/lib/reconcile';
 import type { Task } from '@/types';
 
 // 1 リクエストに載せるタスク数。サーバー側も同じ粒度でクエリを分割するが、
@@ -61,8 +69,6 @@ function toPayload(task: Task): Task {
 
 /** push の結果集計。HTTP が 200 でも「1 件も書けていない」ことがあるため全項目を返す。 */
 interface PushOutcome {
-  /** 送った件数。 */
-  sent: number;
   /** サーバーが実際に書き込んだ件数。 */
   accepted: number;
   /** サーバー側のほうが新しく、上書きしなかった件数。 */
@@ -72,6 +78,8 @@ interface PushOutcome {
   /** サーバーのバリデーションを通らなかった件数。 */
   invalid: number;
 }
+
+const emptyOutcome = (): PushOutcome => ({ accepted: 0, conflicts: 0, skipped: 0, invalid: 0 });
 
 /**
  * タスクをチャンクに分けて順に push する。途中で失敗したら throw し、呼び出し側は
@@ -84,21 +92,17 @@ interface PushOutcome {
  *
  * **throw されないこと（HTTP 200）は「サーバーが書き込んだ」ことを意味しない。**
  * conflicts / skipped / invalid はいずれも 200 で返る「論理的な拒否」なので、
- * ローカルを消すような後戻りできない処理へ進む前には accepted を必ず見ること。
+ * ローカルを消すような後戻りできない処理へ進む前には、サーバーにあることを必ず確かめること。
+ *
+ * @param outcome 途中で例外になっても、そこまでの集計を呼び出し側が見られるように渡せる。
  */
 async function pushInChunks(
   syncCode: string,
   tasks: Task[],
   previousSyncCode?: string,
+  outcome: PushOutcome = emptyOutcome(),
 ): Promise<PushOutcome> {
   const sorted = [...tasks].sort((a, b) => a.updated_at - b.updated_at);
-  const outcome: PushOutcome = {
-    sent: sorted.length,
-    accepted: 0,
-    conflicts: 0,
-    skipped: 0,
-    invalid: 0,
-  };
   for (let i = 0; i < sorted.length; i += PUSH_CHUNK_SIZE) {
     const chunk = sorted.slice(i, i + PUSH_CHUNK_SIZE).map(toPayload);
     const res = await withRetry(() => api.syncPush(syncCode, chunk, previousSyncCode));
@@ -132,19 +136,33 @@ function isStillCurrentCode(syncCode: string): boolean {
  * @param full true なら pull カーソルを無視して全量を取り直す（push が conflicts を返したとき）。
  * @param reconcile true なら全量を取り直し、サーバーに無い行をローカルから消す（照合）。
  *   サーバーの掃除は期限切れの行を記録なしで物理削除するので、差分では消えたことが届かない。
- * @returns 応答を取り込んだら true。同期コードが変わっていて捨てたら false。
+ *   全量の要求が失敗したら、その回は差分を受け取り、照合はしない。
+ * @returns 照合まで終えたら 'reconciled'、取り込みだけなら 'merged'、同期コードが変わっていて
+ *   応答を捨てたら 'discarded'。
  */
 async function pull(
   syncCode: string,
   { full = false, reconcile = false }: { full?: boolean; reconcile?: boolean } = {},
-): Promise<boolean> {
+): Promise<'reconciled' | 'merged' | 'discarded'> {
   // **必ず要求を出す前に控える。** 後に取ると、要求の後に別タブが作って送り、受信まで終えた行を
   // 「応答に無い = サーバーに無い」と誤って消す。
-  const confirmed = reconcile
+  let confirmed = reconcile
     ? confirmedVersions(await db.tasks.where('sync_code').equals(syncCode).toArray())
     : null;
-  const lastSyncedAt = full || reconcile ? 0 : storage.getLastSyncedAt();
-  const { tasks: serverTasks, cursor } = await api.syncPull(syncCode, lastSyncedAt);
+  let response: Awaited<ReturnType<typeof api.syncPull>>;
+  try {
+    response = await api.syncPull(syncCode, full || reconcile ? 0 : storage.getLastSyncedAt());
+  } catch (err) {
+    // 全量だけが失敗し続ける端末（遅い回線など）でも、他端末の変更は受け取れるようにする。
+    // **差分の応答で照合してはいけない**（変わっていない行が、すべて「サーバーに無い」に見える）。
+    // 照合の要求は呼び出し側が残すので、消えた行の片づけと conflicts の取り直しは次の回の全量が行う。
+    if (!confirmed || (err instanceof ApiError && err.status === 403)) throw err;
+    console.warn('[sync] full pull failed, falling back to an incremental pull:', err);
+    confirmed = null;
+    response = await api.syncPull(syncCode, storage.getLastSyncedAt());
+  }
+  const { tasks: serverTasks, cursor } = response;
+  const snapshot = confirmed;
 
   let applied = false;
   // 取り込みと削除は 1 つのトランザクション。途中で失敗したら両方とも巻き戻り、カーソルも進めない。
@@ -159,15 +177,20 @@ async function pull(
     //
     // 同値の行も含め、置き換えた行はサーバーの内容そのものなので「確認済みの版」になる。
     // ローカルのほうが新しくて残した行には印を付けない（未送信のまま守られる）。
+    //
+    // 例外は照合のとき、控えた版のまま変わっていない確認済みの行。サーバーの版のほうが古いのは、
+    // 掃除で消えた後に別の端末の古い編集から作り直されたときなので、サーバーを採る。残すと、
+    // 確認済みの行は送り返されないため、この端末だけが食い違ったままになる。
     const incoming = serverTasks.filter((serverTask, i) => {
       const local = locals[i];
-      return !(local && local.updated_at > serverTask.updated_at);
+      if (!local || local.updated_at <= serverTask.updated_at) return true;
+      return snapshot !== null && isUnchangedSince(snapshot, local);
     });
     await db.tasks.bulkPut(incoming.map(asConfirmed));
 
-    if (confirmed) {
-      const candidates = missingFromServer(confirmed, serverTasks.map((t) => t.id));
-      const purge = idsToPurge(confirmed, await db.tasks.bulkGet(candidates));
+    if (snapshot) {
+      const candidates = missingFromServer(snapshot, serverTasks.map((t) => t.id));
+      const purge = idsToPurge(snapshot, await db.tasks.bulkGet(candidates));
       // 完了ログ（completions）は消さない。レポートはタスクの行が消えても残す。
       await db.tasks.bulkDelete(purge);
       // ここ（全量を受け取った直後）で、足りないプロジェクトの印を作る（後の段階で足す）。
@@ -177,12 +200,12 @@ async function pull(
 
   if (!applied) {
     console.warn('[sync] discarded a pull response for a sync code that is no longer current');
-    return false;
+    return 'discarded';
   }
   // lastSyncedAt はサーバー採番の server_seq ウォーターマーク（pull 専用カーソル）。
   // 全量 pull でも返る cursor は「実在する最大 seq」なので、そのまま保存してよい。
   storage.setLastSyncedAt(cursor);
-  return true;
+  return snapshot ? 'reconciled' : 'merged';
 }
 
 /**
@@ -367,19 +390,20 @@ export function runSync({ reconcile = false }: { reconcile?: boolean } = {}): Pr
   return syncInFlight;
 }
 
-async function runSyncOnce(): Promise<void> {
+/** @returns 送信と、照合つきの受信（全量）の両方を終えたら true。差分で受け取った回は false。 */
+async function runSyncOnce(): Promise<boolean> {
   if (!navigator.onLine) {
     setStatus({ state: 'error', errorKind: 'offline' });
-    return;
+    return false;
   }
   if (!import.meta.env.VITE_API_URL) {
     setStatus({ state: 'error', errorKind: 'not_configured' });
-    return;
+    return false;
   }
   const syncCode = storage.getSyncCode();
   if (!syncCode) {
     setStatus({ state: 'error', errorKind: 'no_code' });
-    return;
+    return false;
   }
   setStatus({ state: 'syncing' });
 
@@ -422,17 +446,18 @@ async function runSyncOnce(): Promise<void> {
   // conflicts による全量 pull では照合しない（照合するのは要求があった回だけ）。
   //
   // push だけが失敗した回も照合する。送れていない行は「確認済みの版」にならないので消えない。
+  let reconciled = false;
   const pullResult = isNotAllowed(pushResult)
     ? pushResult
     : await step(async () => {
         const reconcile = reconcileRequested;
         // 先に下ろし、取り込めなければ戻す。受信中に来た新しい要求は残り、続く回が処理する。
         reconcileRequested = false;
-        let applied = false;
         try {
-          applied = await pull(syncCode, { full: pushConflicts > 0, reconcile });
+          reconciled =
+            (await pull(syncCode, { full: pushConflicts > 0, reconcile })) === 'reconciled';
         } finally {
-          if (reconcile && !applied) reconcileRequested = true;
+          if (reconcile && !reconciled) reconcileRequested = true;
         }
       });
 
@@ -440,7 +465,7 @@ async function runSyncOnce(): Promise<void> {
     const now = Date.now();
     storage.setLastSyncOkAt(now);
     setStatus({ state: 'ok', lastOkAt: now, errorKind: null, skipped: pushSkipped });
-    return;
+    return reconciled;
   }
 
   console.warn('Sync failed:', {
@@ -458,7 +483,7 @@ async function runSyncOnce(): Promise<void> {
       notAllowedNotified = true;
       showToast('この端末の同期コードは未登録です。設定から既存のコードを入力してください', 'warn');
     }
-    return;
+    return false;
   }
 
   // 片方だけ失敗したときは、どちら側が止まっているのかを伝える。
@@ -473,6 +498,7 @@ async function runSyncOnce(): Promise<void> {
     setStatus({ state: 'error', errorKind: 'both_failed', skipped: pushSkipped });
     showToast('同期に失敗しました', 'warn');
   }
+  return false;
 }
 
 let syncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -499,90 +525,137 @@ export function switchSyncCode(newSyncCode: string): Promise<SwitchSyncCodeResul
   return runExclusive(() => switchSyncCodeExclusive(newSyncCode));
 }
 
+/** 中止の文面の結び。行が新しいコードへ移ったかどうかで変える。 */
+const SWITCH_NOT_MOVED = 'この端末のタスクはそのまま残っています';
+const SWITCH_PARTLY_MOVED =
+  '一部のタスクは新しいコードへ移った可能性があります。同じコードでもう一度切り替えてください';
+
 async function switchSyncCodeExclusive(newSyncCode: string): Promise<SwitchSyncCodeResult> {
-  notAllowedNotified = false;
   const oldSyncCode = storage.getSyncCode();
-  const currentTasks = await db.tasks.toArray();
+
+  // 1. 先に、今のコードで照合つきの同期を済ませる。未受信の編集があるまま行を移すと、サーバーに
+  //    拒否されて途中で中止になり、同じコードを使う別の端末からも、移った行が消えてしまう。
+  //    ここで失敗したら何も移さない。今のコードが未登録（403）の端末だけは、同期できないので省く
+  //    （新しい端末を追加するときの普通の状態。案内のトーストも出さない）。
+  if (oldSyncCode) {
+    notAllowedNotified = true;
+    reconcileRequested = true;
+    const reconciled = await runSyncOnce();
+    notAllowedNotified = false;
+    if (!reconciled && status.errorKind !== 'not_allowed') {
+      throw new Error(`切り替える前の同期が終わらなかったため中止しました。${SWITCH_NOT_MOVED}`);
+    }
+  }
+
+  // 2. 「確認済み」の印を外してから送る。中止になったとき、新しいコードへ移った行は今のコードの
+  //    全量に現れないので、印が残っていると次の照合がこの端末から消す。中止の後の全量受信で、
+  //    今のコードに残っている行には印が付き直す。
+  reconcileRequested = true;
+  const currentTasks = await db.transaction('rw', db.tasks, async () => {
+    await db.tasks.toCollection().modify((t) => {
+      delete t.synced_updated_at;
+    });
+    return db.tasks.toArray();
+  });
   const reassigned = currentTasks
     .filter((t) => t.status !== 'deleted')
     .map((t) => ({ ...t, sync_code: newSyncCode }));
 
-  if (reassigned.length > 0) {
-    // previous_sync_code を申告することで、旧コード所有の既存行を新コードへ
-    // 「移動」する書き込みをサーバーが許可する（申告なしの移動は拒否される）。
-    const outcome = await pushInChunks(newSyncCode, reassigned, oldSyncCode ?? undefined);
-
-    // **全件がサーバーに書き込めたときだけ先へ進む。**
-    // この後の db.tasks.clear() は後戻りできない。throw されなかったことは
-    // 「HTTP が通った」だけを意味し、conflicts（サーバーのほうが新しい）や
-    // skipped（別コードの所有）や invalid（検証で落ちた）は 200 で返る。
-    // 従来はそれらを見ずに clear していたため、たとえば「旧コード側のサーバー行のほうが
-    // 新しい」というありふれた状態で切り替えるだけで、そのタスクは新コードへ移らず、
-    // ローカルからも消えて画面から失われていた（旧コードを覚えていれば回収可能だが、
-    // サーバーに無いローカル専用の行は永久に失われる）。
-    if (outcome.accepted !== outcome.sent) {
-      const detail = [
-        outcome.conflicts > 0 ? `他端末の変更が優先: ${outcome.conflicts}件` : null,
-        outcome.skipped > 0 ? `別コードが所有: ${outcome.skipped}件` : null,
-        outcome.invalid > 0 ? `サーバーが受付拒否: ${outcome.invalid}件` : null,
-      ]
-        .filter((s): s is string => s !== null)
-        .join(' / ');
-      console.warn('[switchSyncCode] aborted, not all tasks were stored:', outcome);
-      throw new Error(
-        `${outcome.sent}件中${outcome.accepted}件しかサーバーへ保存できなかったため中止しました` +
-          `（${detail || '原因不明'}）。通常の同期が終わってからもう一度お試しください。` +
-          'この端末のタスクはそのまま残っています',
-      );
+  const outcome = emptyOutcome();
+  let received: Awaited<ReturnType<typeof api.syncPull>>;
+  try {
+    if (reassigned.length > 0) {
+      // previous_sync_code を申告することで、旧コード所有の既存行を新コードへ
+      // 「移動」する書き込みをサーバーが許可する（申告なしの移動は拒否される）。
+      await pushInChunks(newSyncCode, reassigned, oldSyncCode ?? undefined, outcome);
     }
+    received = await withRetry(() => api.syncPull(newSyncCode, 0));
+  } catch (err) {
+    console.warn('[switchSyncCode] aborted by a request error:', outcome, err);
+    // 時間切れなどでは、応答が届かなかっただけで書き込みは済んでいることがある。
+    const notMoved = reassigned.length === 0 || (outcome.accepted === 0 && isPermanentApiError(err));
+    const reason =
+      err instanceof ApiError && err.status === 403
+        ? 'サーバーに登録されていない同期コードのため中止しました。'
+        : `サーバーとの通信に失敗したため中止しました（${err instanceof Error ? err.message : String(err)}）。`;
+    throw new Error(reason + (notMoved ? SWITCH_NOT_MOVED : SWITCH_PARTLY_MOVED));
+  }
+  const { tasks: serverTasks, cursor } = received;
+
+  // 3. **送った全行が新しいコードの全量にあるときだけ先へ進む。** この後のローカルの置き換えは
+  //    後戻りできない。送信が例外にならなかったことは「HTTP が通った」だけを意味し、conflicts /
+  //    skipped / invalid は 200 で返る。受理された件数（accepted）では判定しない: 先に新しいコードへ
+  //    移った端末が編集した行は conflicts になるが、新しいコードに新しい版があるので失われない。
+  //    件数で判定すると、その行がある限り何度やり直しても切り替えられない。
+  const missing = notStored(reassigned, serverTasks);
+  if (missing.length > 0) {
+    const detail = [
+      outcome.conflicts > 0 ? `他端末の変更が優先: ${outcome.conflicts}件` : null,
+      outcome.skipped > 0 ? `別コードが所有: ${outcome.skipped}件` : null,
+      outcome.invalid > 0 ? `サーバーが受付拒否: ${outcome.invalid}件` : null,
+    ]
+      .filter((s): s is string => s !== null)
+      .join(' / ');
+    console.warn('[switchSyncCode] aborted, not all tasks were stored:', missing.length, outcome);
+    throw new Error(
+      `${reassigned.length}件中${missing.length}件をサーバーへ保存できなかったため中止しました` +
+        `（${detail || '原因不明'}）。` +
+        (missing.length === reassigned.length ? SWITCH_NOT_MOVED : SWITCH_PARTLY_MOVED),
+    );
   }
 
-  // 同期コードを保存できなければ、この先の Push 付け替えとローカル消去へ進んではいけない
+  // 同期コードを保存できなければ、この先のローカルの置き換えと Push 付け替えへ進んではいけない
   // （永続値が旧コードのまま、ローカルだけ新コードの内容という食い違いが残る）。
   if (!storage.setSyncCode(newSyncCode)) {
     throw new Error(
       '同期コードを保存できませんでした（ブラウザのストレージが使えない状態です）。' +
-        'この端末のタスクはそのまま残っています',
+        (reassigned.length === 0 ? SWITCH_NOT_MOVED : SWITCH_PARTLY_MOVED),
     );
   }
   window.dispatchEvent(new Event('todo-sync-code-changed'));
   storage.setLastSyncedAt(0);
 
-  // Push 購読をこの端末ごと新コードへ移す。購読は endpoint（端末）単位でサーバーに
-  // 保存されており、再購読の upsert が同じ endpoint の行を新コードへ原子的に
-  // 付け替えるため、旧コード側の購読解除は不要。
-  await migratePushSubscription();
-
-  await db.tasks.clear();
-
-  const { tasks: serverTasks, cursor } = await api.syncPull(newSyncCode, 0);
-
-  const merged = serverTasks.filter((t) => t.status !== 'deleted').map(asConfirmed);
-
-  try {
-    await db.tasks.bulkPut(merged);
-  } catch (err) {
-    console.error('[switchSyncCode] bulkPut failed:', err);
-    const failures = (err as { failures?: unknown[] }).failures;
-    if (Array.isArray(failures)) {
-      console.error('[switchSyncCode] bulkPut per-row failures:', failures);
-    }
-    throw err;
-  }
+  // 4. ローカルを新しいコードの内容へ置き換える。消すのは最初に読んだ版のままの行だけで、切替の間に
+  //    作られた・編集された行は新しいコードの行として残し、次の push で送る。
+  //    push カーソルの基準は置き換えの前に取る。後に取ると、置き換えた直後の編集が基準より古くなり、
+  //    送られない。切替前に要求された下限（pushFloor）は、置き換える行のものなので捨てる。
+  //    注意: このトランザクション内に非 Dexie の await を足さないこと（途中オートコミットで破損する）。
+  const replacedAt = Date.now();
+  pushFloor = null;
+  const { kept, visible } = await db.transaction('rw', db.tasks, async () => {
+    const changed = changedDuringSwitch(currentTasks, await db.tasks.toArray(), serverTasks);
+    const keptRows = changed.map((t) => ({ ...t, sync_code: newSyncCode }));
+    const keptIds = new Set(keptRows.map((t) => t.id));
+    const rows = serverTasks
+      .filter((t) => t.status !== 'deleted' && !keptIds.has(t.id))
+      .map(asConfirmed)
+      .concat(keptRows);
+    await db.tasks.clear();
+    await db.tasks.bulkPut(rows);
+    return { kept: keptRows, visible: rows.filter((t) => t.status !== 'deleted').length };
+  });
 
   storage.setLastSyncedAt(cursor);
-  // 取り込んだ行は既にサーバー上にある。以後の push は「切替後の編集」だけが対象。
-  // 切替前に要求された下限は、消したローカル行のものなので捨てる。
-  const now = Date.now();
-  pushFloor = null;
-  storage.setLastPushedAt(now);
+  // 取り込んだ行は既にサーバー上にある。以後の push は、切替の間と切替後の編集だけが対象。
+  // pushFloor は、置き換えの最中に走った復活処理が要求した下限。
+  storage.setLastPushedAt(
+    kept.reduce((min, t) => Math.min(min, t.updated_at), Math.min(replacedAt, pushFloor ?? replacedAt)) - 1,
+  );
+  // いま全量を受け取ったので、残っている照合の要求は満たされている。
+  reconcileRequested = false;
+
+  // 5. Push 購読をこの端末ごと新コードへ移す。購読は endpoint（端末）単位でサーバーに
+  //    保存されており、再購読の upsert が同じ endpoint の行を新コードへ原子的に
+  //    付け替えるため、旧コード側の購読解除は不要。
+  await migratePushSubscription();
 
   // ここまで来た時点で全量 push と全量 pull が成功している。前のコードで出ていた
   // 「未登録（403）」などのエラー表示を引きずらせない。
+  const now = Date.now();
   storage.setLastSyncOkAt(now);
   setStatus({ state: 'ok', lastOkAt: now, errorKind: null, skipped: 0 });
 
-  return { visible: merged.length };
+  return { visible };
 }
 
 /**

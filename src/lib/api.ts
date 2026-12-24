@@ -27,7 +27,9 @@ async function apiFetch<T>(path: string, body: unknown): Promise<T> {
       signal: controller.signal,
     });
     if (!res.ok) throw new ApiError(res.status, path);
-    return res.json() as Promise<T>;
+    // 本文を読み終えるまで待つ。待たずに返すと finally が先にタイマーを止め、本文が途中で
+    // 止まった応答をいつまでも待ち続ける（同期は直列なので、以後の同期もすべて止まる）。
+    return (await res.json()) as T;
   } finally {
     clearTimeout(timer);
   }
