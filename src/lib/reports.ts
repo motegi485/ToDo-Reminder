@@ -1,6 +1,6 @@
 import { db } from './db';
 import { startOfDay, startOfWeek } from './recurrence';
-import { isMemo, type Task } from '@/types';
+import { isTask, type Task } from '@/types';
 
 function dayKey(d: Date): string {
   const y = d.getFullYear();
@@ -22,9 +22,9 @@ export interface WeeklyCompletionRate {
 export async function getWeeklyCompletionRate(now: Date = new Date()): Promise<WeeklyCompletionRate> {
   const weekStart = startOfWeek(now).getTime();
   const tasks = await db.tasks.where('updated_at').above(weekStart).toArray();
-  // メモは達成率の対象外。メモは完了しないので、数えると分母だけが増えて
+  // メモとプロジェクトの印は達成率の対象外。どちらも完了しないので、数えると分母だけが増えて
   // 「メモを足しただけで達成率が下がる」ことになる。
-  const inWeek = tasks.filter((t) => t.status !== 'deleted' && !isMemo(t));
+  const inWeek = tasks.filter((t) => t.status !== 'deleted' && isTask(t));
   // 今週中に完了した繰り返しタスク（復活して active に戻っていても完了扱いにする）。
   // 完了ログは全タスク分あるが、ここは繰り返しの復活を拾い直すためだけの補正なので
   // recurrence_rule で絞る（非繰り返しは status === 'completed' で足りる）。

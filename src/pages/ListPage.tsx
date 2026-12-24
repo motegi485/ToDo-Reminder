@@ -58,7 +58,7 @@ export default function ListPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loading]);
 
-  // 選択中プロジェクトが消滅した（タスク削除・完了や、リネームで別名になった）場合、
+  // 選択中プロジェクトが消滅した（削除されたか、リネームで別名になった）場合、
   // 「すべて」へ自動フォールバックする。groups はレンダー時点の値を使う（groupsRef ではない）。
   const selectedExists =
     selected.kind !== 'project' || groups === undefined || groups.some((g) => g.name === selected.name);

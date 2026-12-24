@@ -3,6 +3,7 @@ import { storage } from '@/lib/storage';
 import { api, ApiError } from '@/lib/api';
 import { subscribePush } from '@/lib/notifyClient';
 import { showToast } from '@/components/ui/Toast';
+import { addMissingMarks } from '@/lib/projectMarks';
 import {
   changedDuringSwitch,
   confirmedVersions,
@@ -12,7 +13,7 @@ import {
   missingFromServer,
   notStored,
 } from '@/lib/reconcile';
-import type { Task } from '@/types';
+import { isProjectMark, type Task } from '@/types';
 
 // 1 リクエストに載せるタスク数。サーバー側も同じ粒度でクエリを分割するが、
 // リクエスト本文の肥大化（初回同期・切替時の全量 push）を避けるため
@@ -165,6 +166,7 @@ async function pull(
   const snapshot = confirmed;
 
   let applied = false;
+  let marksAdded = false;
   // 取り込みと削除は 1 つのトランザクション。途中で失敗したら両方とも巻き戻り、カーソルも進めない。
   // 注意: このトランザクション内に非 Dexie の await を足さないこと（途中オートコミットで破損する）。
   await db.transaction('rw', db.tasks, async () => {
@@ -193,7 +195,18 @@ async function pull(
       const purge = idsToPurge(snapshot, await db.tasks.bulkGet(candidates));
       // 完了ログ（completions）は消さない。レポートはタスクの行が消えても残す。
       await db.tasks.bulkDelete(purge);
-      // ここ（全量を受け取った直後）で、足りないプロジェクトの印を作る（後の段階で足す）。
+      // 足りないプロジェクトの印をまとめて作る。**同期できる端末では、全量を受け取った直後の
+      // ここ以外でまとめて作らないこと。** 古いデータのまま作ると、他の端末で削除したプロジェクトを
+      // 全端末に復活させる。
+      //
+      // 同じ理由で、サーバーにある行（確認済みの版）と印だけから決める。サーバーに無いまま端末に
+      // 残った行（送られない行など）まで数えると、開くたびに、削除したプロジェクトを作り直す。
+      // まだ送っていない行は、保存時（ensureProjectMark）か、送った後の照合で印が付く。
+      const rows = await db.tasks.where('sync_code').equals(syncCode).toArray();
+      marksAdded = await addMissingMarks(
+        rows.filter((t) => isProjectMark(t) || isConfirmed(t)),
+        syncCode,
+      );
     }
     applied = true;
   });
@@ -205,6 +218,8 @@ async function pull(
   // lastSyncedAt はサーバー採番の server_seq ウォーターマーク（pull 専用カーソル）。
   // 全量 pull でも返る cursor は「実在する最大 seq」なので、そのまま保存してよい。
   storage.setLastSyncedAt(cursor);
+  // 作った印は、続けてもう 1 回同期して送る。
+  if (marksAdded) syncRerunRequested = true;
   return snapshot ? 'reconciled' : 'merged';
 }
 
@@ -390,6 +405,30 @@ export function runSync({ reconcile = false }: { reconcile?: boolean } = {}): Pr
   return syncInFlight;
 }
 
+/**
+ * 同期できない端末（API 未設定・同期コードなし・未登録の 403）で、端末のデータだけから
+ * 足りないプロジェクトの印を作る。
+ *
+ * **一度でも同期に成功した端末では作らない。** 登録済みのコードが後から許可リストを外れて 403 に
+ * なった端末は、古いデータを持っている。そこで作ると、許可が戻ったときに、その間に他の端末で
+ * 削除したプロジェクトを全端末に復活させる（許可が戻れば、照合が最新のデータで作る）。
+ */
+async function addMarksWithoutServer(): Promise<void> {
+  if (storage.getLastSyncOkAt() !== null) return;
+  try {
+    await db.transaction('rw', db.tasks, async () => {
+      await addMissingMarks(await db.tasks.toArray(), storage.getSyncCode() ?? '');
+    });
+  } catch (err) {
+    console.warn('[sync] failed to add project marks:', err);
+  }
+}
+
+/** 同期機能を持たないビルド（API 未設定）の起動時に呼ぶ。 */
+export function markProjectsWithoutSync(): Promise<void> {
+  return runExclusive(addMarksWithoutServer);
+}
+
 /** @returns 送信と、照合つきの受信（全量）の両方を終えたら true。差分で受け取った回は false。 */
 async function runSyncOnce(): Promise<boolean> {
   if (!navigator.onLine) {
@@ -403,6 +442,7 @@ async function runSyncOnce(): Promise<boolean> {
   const syncCode = storage.getSyncCode();
   if (!syncCode) {
     setStatus({ state: 'error', errorKind: 'no_code' });
+    if (reconcileRequested) await addMarksWithoutServer();
     return false;
   }
   setStatus({ state: 'syncing' });
@@ -483,6 +523,7 @@ async function runSyncOnce(): Promise<boolean> {
       notAllowedNotified = true;
       showToast('この端末の同期コードは未登録です。設定から既存のコードを入力してください', 'warn');
     }
+    if (reconcileRequested) await addMarksWithoutServer();
     return false;
   }
 
@@ -513,7 +554,7 @@ export function scheduleSync(delayMs = 1500): void {
 }
 
 interface SwitchSyncCodeResult {
-  /** UI に表示される（deleted 以外の）タスク件数 */
+  /** UI に表示される（deleted とプロジェクトの印を除く）件数 */
   visible: number;
 }
 
@@ -632,7 +673,7 @@ async function switchSyncCodeExclusive(newSyncCode: string): Promise<SwitchSyncC
       .concat(keptRows);
     await db.tasks.clear();
     await db.tasks.bulkPut(rows);
-    return { kept: keptRows, visible: rows.filter((t) => t.status !== 'deleted').length };
+    return { kept: keptRows, visible: rows.filter((t) => t.status !== 'deleted' && !isProjectMark(t)).length };
   });
 
   storage.setLastSyncedAt(cursor);

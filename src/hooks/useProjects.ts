@@ -1,15 +1,19 @@
 import { useEffect, useRef } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '@/lib/db';
+import { groupByProject } from '@/lib/projectRows';
 import { compareProjectGroups, isDepartingRow } from '@/lib/sort';
 import { useSortOrder } from '@/hooks/useSortOrder';
-import { isMemo, type SortOrder, type Task } from '@/types';
+import { isTask, type SortOrder, type Task } from '@/types';
 
 // コンポーネントの ProjectGroup（components/project/ProjectGroup.tsx）と紛らわしい
 // ため Data 接尾辞。フックの戻り値専用の内部型。
 interface ProjectGroupData {
   name: string | null;
-  /** タスクとメモが混在する。種別は `kind` で見分ける（一覧は両方を同じ列に並べる）。 */
+  /**
+   * タスクとメモが混在する。種別は `kind` で見分ける（一覧は両方を同じ列に並べる）。
+   * 完了済み・アーカイブも含む。中身の無いプロジェクト（印だけ）では空になる。
+   */
   tasks: Task[];
   /** 未完了「タスク」の数。メモは完了の概念を持たないので数えない。 */
   remaining: number;
@@ -31,31 +35,17 @@ interface GroupMeta {
 const NO_DEPARTURES: ReadonlySet<string> = new Set();
 
 function buildGroups(tasks: Task[], departures: ReadonlySet<string>): GroupMeta[] {
-  const map = new Map<string | null, GroupMeta>();
-  for (const t of tasks) {
-    if (t.status === 'deleted') continue;
-    const key = t.project_name;
-    let g = map.get(key);
-    if (!g) {
-      g = {
-        key,
-        name: t.project_name,
-        tasks: [],
-        remaining: 0,
-        departing: 0,
-        oldestCreatedAt: t.created_at,
-      };
-      map.set(key, g);
-    }
+  return groupByProject(tasks).map(({ name, rows, oldestCreatedAt }) => ({
+    key: name,
+    name,
+    tasks: rows,
     // メモは完了の概念を持たず常に active なので、「未完了件数」には数えない。
     // ここを数えてしまうと、未完了タスクが 0 のプロジェクトでもチップやヘッダーが
     // 「未完了 N件」と表示してしまう。
-    if (t.status === 'active' && !isMemo(t)) g.remaining++;
-    if (isDepartingRow(t, departures)) g.departing++;
-    if (t.created_at < g.oldestCreatedAt) g.oldestCreatedAt = t.created_at;
-    g.tasks.push(t);
-  }
-  return Array.from(map.values());
+    remaining: rows.filter((t) => t.status === 'active' && isTask(t)).length,
+    departing: rows.filter((t) => isDepartingRow(t, departures)).length,
+    oldestCreatedAt,
+  }));
 }
 
 // タスクの完了・削除で件数などが同点になっただけで、意図しない並び替えに見えないように、

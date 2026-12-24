@@ -3,9 +3,9 @@ export type TaskStatus = 'active' | 'completed' | 'deleted';
 
 /**
  * 行の種別。null はタスク（既存行はすべて null）。
- * タスクとメモは同じ tasks ストア／テーブルに同居し、この値だけで区別する。
+ * タスク・メモ・プロジェクトの印は同じ tasks ストア／テーブルに同居し、この値だけで区別する。
  */
-export type RowKind = 'memo';
+export type RowKind = 'memo' | 'project';
 
 /** メモの種類。アイコン・入力キーボード・マスクの有無を決めるためだけに使う。 */
 export type MemoType = 'phone' | 'email' | 'password' | 'other';
@@ -79,6 +79,7 @@ export interface Task {
   // 行の種別。null はタスク。'memo' のときだけ下の memo_* が意味を持つ。
   // メモは完了の概念を持たないため status は常に 'active'（削除時のみ 'deleted'）で、
   // reminder_* / recurrence_rule / due_date はすべて null になる。
+  // 'project' はプロジェクトの印（src/lib/projectMarks.ts）。一覧のカードにはせず、件数にも数えない。
   kind: RowKind | null;
   // メモの種類。kind === 'memo' 以外では null。
   memo_type: MemoType | null;
@@ -114,6 +115,19 @@ export interface Memo extends Task {
   kind: 'memo';
   memo_type: MemoType;
   memo_value: string;
+}
+
+/**
+ * 行がタスクか。既存行は kind が undefined になり得るため == で見る。
+ * 「メモでない」で代用しないこと（プロジェクトの印や、この版が知らない種別まで数えてしまう）。
+ */
+export function isTask(row: Task): boolean {
+  return row.kind == null;
+}
+
+/** 「この名前のプロジェクトがある」ことだけを表す行か。 */
+export function isProjectMark(row: Task): boolean {
+  return row.kind === 'project';
 }
 
 /** 行がメモか。既存行は kind が undefined になり得るため、厳密一致で判定する。 */

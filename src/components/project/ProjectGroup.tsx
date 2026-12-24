@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ChevronDown, Inbox, MoreVertical, Pencil } from 'lucide-react';
+import { ChevronDown, Inbox, MoreVertical, Pencil, Trash2 } from 'lucide-react';
 import {
   DndContext,
   KeyboardSensor,
@@ -20,6 +20,7 @@ import { SortableTaskCard } from '@/components/task/SortableTaskCard';
 import { SortableMemoCard } from '@/components/memo/SortableMemoCard';
 import { CardErrorFallback } from '@/components/task/CardErrorFallback';
 import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
+import { DeleteProjectDialog } from './DeleteProjectDialog';
 import { RenameProjectDialog } from './RenameProjectDialog';
 import { isDepartingRow, sortTasksInGroup } from '@/lib/sort';
 import { reorderTask } from '@/lib/taskRepo';
@@ -52,6 +53,7 @@ export function ProjectGroup({
   const [open, setOpen] = useState<boolean>(() => isExpanded(name));
   const [menuOpen, setMenuOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   // ドラッグ確定直後の楽観的 active 並び順。DB(live query)が追いつくまでの一瞬だけ使い、
   // スナップバック/二重アニメを防ぐ。DB 由来の並びが変わったら破棄する（下の effect で reconcile）。
@@ -219,7 +221,7 @@ export function ProjectGroup({
             {menuOpen && (
               <div
                 role="menu"
-                className="absolute right-0 top-full mt-1 z-50 min-w-[150px] origin-top-right menu-in rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg py-1 text-[0.9375rem]"
+                className="absolute right-0 top-full mt-1 z-50 min-w-[150px] origin-top-right menu-in whitespace-nowrap rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg py-1 text-[0.9375rem]"
               >
                 <button
                   type="button"
@@ -232,6 +234,18 @@ export function ProjectGroup({
                 >
                   <Pencil aria-hidden className="h-4 w-4 text-slate-400 dark:text-slate-500" />
                   名前を変更
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-red-600 hover:bg-red-50 dark:hover:bg-red-900/30"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setDeleteOpen(true);
+                  }}
+                >
+                  <Trash2 aria-hidden className="h-4 w-4" />
+                  プロジェクトを削除
                 </button>
               </div>
             )}
@@ -284,6 +298,14 @@ export function ProjectGroup({
 
       {renameOpen && name !== null && (
         <RenameProjectDialog open={renameOpen} currentName={name} onClose={() => setRenameOpen(false)} />
+      )}
+      {deleteOpen && name !== null && (
+        <DeleteProjectDialog
+          open={deleteOpen}
+          name={name}
+          rows={tasks}
+          onClose={() => setDeleteOpen(false)}
+        />
       )}
     </section>
   );

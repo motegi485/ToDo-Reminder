@@ -8,7 +8,7 @@ import { subscribePush } from '@/lib/notifyClient';
 import { reviveRecurringTasks, undoCompletion } from '@/lib/taskRepo';
 import { subscribeCompletions } from '@/lib/completionEvents';
 import { cancelFlight } from '@/lib/completionFlight';
-import { runSync } from '@/lib/sync';
+import { markProjectsWithoutSync, runSync } from '@/lib/sync';
 import { CONSTANTS } from '@/lib/constants';
 import ListPage from '@/pages/ListPage';
 import ReportPage from '@/pages/ReportPage';
@@ -45,6 +45,7 @@ export default function App() {
         // オフラインで開いた回も、照合の要求だけは立てておく（同期そのものは走らない）。
         // 立てないと、つながった後の同期が差分だけになり、サーバーの掃除で消えた行が残る。
         if (import.meta.env.VITE_API_URL) void runSync({ reconcile: true }).catch(() => {});
+        else void markProjectsWithoutSync();
         run();
         return;
       }

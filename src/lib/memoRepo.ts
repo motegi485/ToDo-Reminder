@@ -1,5 +1,6 @@
 import { db } from './db';
 import { storage } from './storage';
+import { ensureProjectMark } from './projectMarks';
 import { scheduleSync } from './sync';
 import { normalizeColor } from './taskColors';
 import { generateId, normalizeProjectName, topSortOrder } from './taskRepo';
@@ -75,17 +76,22 @@ export async function createMemo(input: MemoInput): Promise<Task> {
   await db.transaction('rw', db.tasks, async () => {
     memo.sort_order = await topSortOrder(memo.project_name);
     await db.tasks.put(memo);
+    await ensureProjectMark(memo.project_name);
   });
   scheduleSync();
   return memo;
 }
 
 export async function updateMemo(id: string, input: MemoInput): Promise<Task | null> {
-  const existing = await db.tasks.get(id);
-  if (!existing) return null;
-  const memo = buildMemo(input, existing);
-  await db.tasks.put(memo);
-  scheduleSync();
+  let memo: Task | null = null;
+  await db.transaction('rw', db.tasks, async () => {
+    const existing = await db.tasks.get(id);
+    if (!existing) return;
+    memo = buildMemo(input, existing);
+    await db.tasks.put(memo);
+    await ensureProjectMark(memo.project_name);
+  });
+  if (memo) scheduleSync();
   return memo;
 }
 

@@ -6,6 +6,9 @@ import {
   recurrenceReminderTime,
   reviveUpdatedAt,
 } from './recurrence';
+import { generateId } from './id';
+import { ensureProjectMark } from './projectMarks';
+import { renameWrites } from './projectRows';
 import { ensurePushedFrom, scheduleSync } from './sync';
 import { isListedRow, taskOrderKey } from './sort';
 import { emitCompletion, holdDeparture, type CompletionEvent } from './completionEvents';
@@ -22,15 +25,8 @@ const REORDER_STEP = 1000;
 // 完了を退けて active へ戻すときに書く値。完了の時刻とアーカイブは残さない。
 const REOPENED = { status: 'active', completed_at: null, archived_at: null } as const;
 
-/** UUID v4 を生成する。memoRepo からも使うため export している。 */
-export function generateId(): string {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
+// memoRepo などが taskRepo から読むので、ここからも出しておく。
+export { generateId };
 
 export interface TaskInput {
   title: string;
@@ -167,6 +163,7 @@ export async function createTask(input: TaskInput): Promise<Task> {
   await db.transaction('rw', db.tasks, async () => {
     task.sort_order = await topSortOrder(task.project_name);
     await db.tasks.put(task);
+    await ensureProjectMark(task.project_name);
   });
   scheduleSync();
   return task;
@@ -201,6 +198,7 @@ export async function updateTask(id: string, input: TaskInput): Promise<Task | n
       Object.assign(task, REOPENED);
     }
     await db.tasks.put(task);
+    await ensureProjectMark(task.project_name);
     // 編集によって完了が退いたのなら、完了ログも対にして取り下げる。ここを抜かすと
     // 「未完了に戻したのにヒートマップのセルが濃いまま」になり、値を戻して完了させ直すと
     // 実際には 1 回の完了がログ 2 件に増える。
@@ -278,16 +276,17 @@ export async function setDueDate(id: string, due: string | null): Promise<Task |
 }
 
 export interface RenameProjectResult {
-  /** 実際にリネームされたタスク件数（0 件なら旧名のタスクが既に存在しなかった＝並行操作等）。 */
+  /** 実際にリネームされた行数（印を含む。0 件なら旧名の行が既に存在しなかった＝並行操作等）。 */
   renamed: number;
   /** 変更先の名前が既存の別プロジェクトと同名で、統合になったかどうか。 */
   merged: boolean;
 }
 
 /**
- * プロジェクト名を一括変更する。「プロジェクト」は独立エンティティを持たず
- * project_name 文字列の一致でグルーピングされているだけなので、対象は
- * 該当 project_name を持つ全タスク（status は問わず active/completed/deleted 全て）。
+ * プロジェクト名を一括変更する。プロジェクトの同一性は project_name 文字列の一致なので、
+ * 対象は該当 project_name を持つ全行（印・メモを含み、status は問わず active/completed/deleted 全て）。
+ * 中身の無いプロジェクトも、印が 1 行あるので変更できる。統合すると同じ名前の印が 2 行になるが、
+ * 一覧は名前で畳むので片づけない。
  * updated_at を進めた通常のタスク更新として bulkPut するだけで、既存の
  * push/pull（LWW）パイプラインにそのまま乗って多端末へ伝播する
  * （サーバー側の変更は不要）。
@@ -299,7 +298,7 @@ export async function renameProject(oldName: string, newNameRaw: string): Promis
   if (err) throw new Error(err);
   if (newName === oldName) return { renamed: 0, merged: false };
 
-  let renamed = 0;
+  let updated: Task[] = [];
   let merged = false;
   await db.transaction('rw', db.tasks, async () => {
     const targets = await db.tasks.where('project_name').equals(oldName).toArray();
@@ -311,17 +310,15 @@ export async function renameProject(oldName: string, newNameRaw: string): Promis
         .equals(newName)
         .filter((t) => t.status !== 'deleted')
         .count()) > 0;
-    // completed タスクの達成順（updated_at の大小関係）を保つため、一律で同一時刻にせず
-    // updated_at 昇順 + 1ms ずつ加算する（順序保存写像なので sortTasksInGroup の昇順/降順に依らず
-    // 相対的な達成順は維持される）。
-    targets.sort((a, b) => a.updated_at - b.updated_at);
-    const base = Date.now();
-    const updated = targets.map((t, i) => ({ ...t, project_name: newName, updated_at: base + i }));
+    // completed タスクの達成順（updated_at の大小関係）を保つため、一律で同一時刻にしない。
+    updated = renameWrites(targets, newName, Date.now());
     await db.tasks.bulkPut(updated);
-    renamed = updated.length;
   });
 
+  const renamed = updated.length;
   if (renamed > 0) {
+    // 端末の時計が戻っていても、次の push で必ず送る。
+    ensurePushedFrom(Math.min(...updated.map((t) => t.updated_at)));
     // ProjectGroup は name を React key に使っているため、リネームで別コンポーネントとして
     // 再マウントされる。その再マウント（isExpanded の再評価）より前に展開状態を移行しておく。
     migrateProjectState(oldName, newName);
