@@ -1,22 +1,26 @@
 import { useEffect } from 'react';
 import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { Layout } from '@/components/layout/Layout';
-import { ToastContainer } from '@/components/ui/Toast';
+import { showToast, ToastContainer } from '@/components/ui/Toast';
 import { MobilePwaGuide } from '@/components/ui/MobilePwaGuide';
 import { fireDueLocalNotifications } from '@/lib/offlineNotify';
 import { subscribePush } from '@/lib/notifyClient';
-import { reviveRecurringTasks } from '@/lib/taskRepo';
+import { reviveRecurringTasks, undoCompletion } from '@/lib/taskRepo';
+import { subscribeCompletions } from '@/lib/completionEvents';
 import { runSync } from '@/lib/sync';
 import { CONSTANTS } from '@/lib/constants';
 import ListPage from '@/pages/ListPage';
 import ReportPage from '@/pages/ReportPage';
 import SettingsPage from '@/pages/SettingsPage';
+import CompletedPage from '@/pages/CompletedPage';
 
 // 起動時・前面復帰時に、繰り返しタスクの復活より先に同期（pull）を待つ上限。
 // 回線が悪いと runSync はタイムアウト（15 秒）まで返らないため、待ち切って復活させる。
 const SYNC_BEFORE_REVIVE_WAIT_MS = 4000;
 // 前面復帰のたびに同期すると、タブを行き来するだけで pull が増える。間隔を空ける。
 const VISIBLE_SYNC_MIN_INTERVAL_MS = 60 * 1000;
+// 完了の「元に戻す」を出しておく時間。
+const UNDO_COMPLETION_TOAST_MS = 5000;
 
 export default function App() {
   useEffect(() => {
@@ -97,11 +101,29 @@ export default function App() {
     };
   }, []);
 
+  // この端末の操作で完了になったら「元に戻す」を出す。
+  useEffect(
+    () =>
+      subscribeCompletions(({ before, after }) => {
+        showToast('完了にしました', 'info', {
+          key: 'completion',
+          durationMs: UNDO_COMPLETION_TOAST_MS,
+          action: {
+            label: '元に戻す',
+            onAction: () =>
+              void undoCompletion(before, after).catch(() => showToast('保存に失敗しました', 'error')),
+          },
+        });
+      }),
+    [],
+  );
+
   return (
     <BrowserRouter>
       <Routes>
         <Route element={<Layout />}>
           <Route path="/" element={<ListPage />} />
+          <Route path="/done" element={<CompletedPage />} />
           <Route path="/report" element={<ReportPage />} />
           <Route path="/settings" element={<SettingsPage />} />
         </Route>

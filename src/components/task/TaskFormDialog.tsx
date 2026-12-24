@@ -205,7 +205,11 @@ export function TaskFormDialog({
         subtasks: values.subtasks?.filter((s) => s.title.trim().length > 0) ?? null,
       };
       if (editing) {
-        await updateTask(editing.id, payload);
+        // null = 行が無いか削除済み。入力を失わないよう、フォームは閉じない。
+        if ((await updateTask(editing.id, payload)) === null) {
+          showToast('このタスクは削除されています', 'warn');
+          return;
+        }
         showToast('タスクを更新しました', 'success');
       } else {
         await createTask(payload);

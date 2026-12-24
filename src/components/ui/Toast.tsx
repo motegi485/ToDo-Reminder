@@ -12,12 +12,15 @@ export interface ToastOptions {
   action?: ToastAction;
   /** 表示時間(ms)。既定 3000。取り消しなど操作を伴うものは長めにする。 */
   durationMs?: number;
+  /** 同じ key のトーストは積まずに差し替える。 */
+  key?: string;
 }
 
 interface ToastItem {
   id: number;
   text: string;
   kind: ToastKind;
+  key?: string;
   action?: ToastAction;
   durationMs: number;
 }
@@ -33,6 +36,7 @@ export function showToast(text: string, kind: ToastKind = 'info', options?: Toas
         id: nextId++,
         text,
         kind,
+        key: options?.key,
         action: options?.action,
         durationMs: options?.durationMs ?? DEFAULT_DURATION_MS,
       },
@@ -57,7 +61,11 @@ export function ToastContainer() {
     const current = timers.current;
     const handler = (e: Event) => {
       const detail = (e as CustomEvent<ToastItem>).detail;
-      setItems((prev) => [...prev, detail]);
+      // 差し替えられる側のタイマーは残るが、id が違うので新しいトーストは消さない。
+      setItems((prev) => [
+        ...(detail.key ? prev.filter((i) => i.key !== detail.key) : prev),
+        detail,
+      ]);
       const timer = setTimeout(() => {
         current.delete(detail.id);
         setItems((prev) => prev.filter((i) => i.id !== detail.id));

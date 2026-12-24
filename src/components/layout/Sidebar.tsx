@@ -1,18 +1,13 @@
 import { NavLink } from 'react-router-dom';
-import { ListTodo, BarChart2, Settings } from 'lucide-react';
-
-const items = [
-  { to: '/', icon: ListTodo, label: 'リスト' },
-  { to: '/report', icon: BarChart2, label: 'レポート' },
-  { to: '/settings', icon: Settings, label: '設定' },
-];
+import { NAV_ITEMS, navIconProps } from './navItems';
 
 export function Sidebar() {
   return (
-    <aside className="hidden lg:flex flex-col w-56 shrink-0 border-r border-slate-200 dark:border-slate-800 p-4 gap-1">
+    // 画面に固定する。本文と一緒に流れると、下へスクロールしたときに「完了済み」が画面の外へ出る。
+    <aside className="hidden lg:flex lg:sticky lg:top-0 lg:h-lvh lg:self-start overflow-y-auto flex-col w-56 shrink-0 border-r border-slate-200 dark:border-slate-800 p-4 gap-1">
       <div className="px-3 py-4 text-lg font-semibold">ToDo リマインダー</div>
       <nav className="flex flex-col gap-1">
-        {items.map(({ to, icon: Icon, label }) => (
+        {NAV_ITEMS.map(({ to, icon: Icon, label }) => (
           <NavLink
             key={to}
             to={to}
@@ -26,7 +21,9 @@ export function Sidebar() {
               ].join(' ')
             }
           >
-            <Icon size={18} />
+            <span className="flex" {...navIconProps(to)}>
+              <Icon size={18} />
+            </span>
             {label}
           </NavLink>
         ))}

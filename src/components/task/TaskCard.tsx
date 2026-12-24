@@ -10,7 +10,6 @@ import {
   MoreVertical,
   Pencil,
   Repeat,
-  RotateCcw,
   Trash2,
 } from 'lucide-react';
 import { accentForTask } from './accentColor';
@@ -21,7 +20,7 @@ import { normalizeSubtasks } from '@/lib/subtasks';
 import { DueDateSheet } from './DueDateSheet';
 import { SnoozeSheet } from './SnoozeSheet';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
-import { completeTask, deleteTask, restoreTask, setQuantitativeValue, uncompleteTask } from '@/lib/taskRepo';
+import { completeTask, deleteTask, restoreTask, setQuantitativeValue } from '@/lib/taskRepo';
 import { showToast } from '@/components/ui/Toast';
 import { haptic } from '@/hooks/useHaptic';
 import { FLY_OUT_MS, useSwipeAction } from '@/hooks/useSwipeAction';
@@ -31,25 +30,8 @@ import type { Task } from '@/types';
 
 const COMMIT_DELAY_MS = 260;
 
-// 右スワイプで一覧の別の場所へ移したタスクの id と時刻（完了 / 未完了に戻す）。
-// どちらも SortableTaskCard ↔ TaskCard の差し替えを伴い、別インスタンスとして
-// 再マウントされるため、「右へ抜けた」という文脈を props では渡せない。
-// モジュールスコープに置いて受け渡す。
-const swipeMovedAt = new Map<string, number>();
-// この時間を過ぎた記録は「別の操作で動いた」とみなして演出しない。
-const FLY_IN_WINDOW_MS = 1500;
-// global.css の .task-fly-in の duration と同値に保つこと。
-const FLY_IN_MS = 300;
 // 削除の取り消しトーストの表示時間。既定の 3 秒より長くして押す余裕を作る。
 const UNDO_TOAST_MS = 5000;
-
-function markSwipedAway(id: string): void {
-  const now = Date.now();
-  for (const [key, at] of swipeMovedAt) {
-    if (now - at > FLY_IN_WINDOW_MS) swipeMovedAt.delete(key);
-  }
-  swipeMovedAt.set(id, now);
-}
 
 interface Props {
   task: Task;
@@ -87,13 +69,6 @@ export function TaskCard({
   const [completionDraft, setCompletionDraft] = useState('');
   const [pending, setPending] = useState(false);
   const [animateCheck, setAnimateCheck] = useState(false);
-  // 右スワイプで抜けていったカードが移動先で再マウントされた回か。
-  // その回だけ画面右側から入ってくる（抜けた方向と揃える）。
-  const [flyIn, setFlyIn] = useState(() => {
-    if (prefersReducedMotion()) return false;
-    const at = swipeMovedAt.get(task.id);
-    return at !== undefined && Date.now() - at < FLY_IN_WINDOW_MS;
-  });
   // アクションラベル 1 つぶんの実幅(px)。文字サイズ設定で変わるため実測する。
   const [actionLabelWidth, setActionLabelWidth] = useState(0);
   const measureActionLabel = useCallback((el: HTMLSpanElement | null) => {
@@ -102,7 +77,6 @@ export function TaskCard({
   const menuRef = useRef<HTMLDivElement>(null);
   const quantInputRef = useRef<HTMLInputElement>(null);
   const commitTimer = useRef<number | null>(null);
-  const uncompleteInFlight = useRef(false);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -121,16 +95,15 @@ export function TaskCard({
     };
   }, [menuOpen]);
 
-  const completed = task.status === 'completed';
-  const showChecked = completed || pending; // 見た目用のチェック状態（楽観表示を含む）
+  // このカードは未完了のタスクだけを描く。pending は完了を書き込むまでの楽観表示。
+  const showChecked = pending;
   // サブタスクは必ず正規化してから読む。pull はサーバー応答をそのまま Dexie へ入れるため、
   // 別バージョンのクライアントが書いた形や壊れた値がここまで届きうる（src/lib/subtasks.ts）。
   const subtasks = normalizeSubtasks(task.subtasks);
   const doneCount = subtasks?.filter((s) => s.done).length ?? 0;
-  // 未完了の子を残したままの完了は「確認してから」。完了済みタスクでは問わない。
-  const hasUnfinishedSubtasks = !completed && subtasks !== null && doneCount < subtasks.length;
-  // 完了タスクは overdue 扱いしない（テキストの「期限切れ」も赤配色も未完了限定。§4.2）。
-  const due = task.due_date ? formatDuePill(task.due_date, new Date(), !completed) : null;
+  // 未完了の子を残したままの完了は「確認してから」。
+  const hasUnfinishedSubtasks = subtasks !== null && doneCount < subtasks.length;
+  const due = task.due_date ? formatDuePill(task.due_date, new Date(), true) : null;
   const dueToneClass = due
     ? {
         overdue: 'bg-red-50 text-red-600 dark:bg-red-950/40 dark:text-red-400',
@@ -156,21 +129,6 @@ export function TaskCard({
     : task.reminder_time
       ? formatReminderAbsolute(task.reminder_time)
       : null;
-
-  // 実状態が completed になったら楽観表示(pending)を解除して整合させる
-  useEffect(() => {
-    if (completed) setPending(false);
-  }, [completed]);
-
-  useEffect(() => {
-    if (!flyIn) return;
-    // 演出の記録は一度使ったら消す（同じタスクを再度動かしたときに二重に効かせない）。
-    swipeMovedAt.delete(task.id);
-    // 通常は onAnimationEnd で畳むが、非表示タブでは animationend が来ないまま止まる。
-    // flyIn が残ると overflow-hidden も残って三点メニューが切れるので、必ずタイマーでも畳む。
-    const timer = window.setTimeout(() => setFlyIn(false), FLY_IN_MS + 100);
-    return () => window.clearTimeout(timer);
-  }, [flyIn, task.id]);
 
   // アンマウント時に保留中の完了コミットを取りこぼさず即時確定する。
   // （楽観表示のまま別タブへ移動するなどでカードが消えても完了が失われないように）
@@ -206,22 +164,7 @@ export function TaskCard({
     }, delayMs);
   };
 
-  const handleCheck = async () => {
-    if (completed) {
-      // 未完了に戻す: 遅延なしで即コミットのため、コミット待ちがないぶん
-      // 二度タップで uncompleteTask が二重に走りやすい。ガードする。
-      if (uncompleteInFlight.current) return;
-      uncompleteInFlight.current = true;
-      haptic('select');
-      try {
-        await uncompleteTask(task.id);
-      } catch {
-        showToast('保存に失敗しました', 'error');
-      } finally {
-        uncompleteInFlight.current = false;
-      }
-      return;
-    }
+  const handleCheck = () => {
     if (openQuantModal()) return;
     // 未完了のサブタスクが残っているなら、完了させる前に一度確認する。
     if (hasUnfinishedSubtasks) {
@@ -263,31 +206,9 @@ export function TaskCard({
     await deleteTask(task.id);
   };
 
-  // 右スワイプ = 完了 / 完了済みなら未完了に戻す。どちらもカードが一覧の別の場所へ移るので、
-  // 戻さずそのまま右へ抜けさせ、抜けきってから DB をコミットする（移動先へは右から入ってくる）。
-  // 未完了の定量タスクだけは完了とは限らない（進捗モーダルが開くだけ）ので、その場に戻す。
+  // 右スワイプ = 完了。カードは戻さずそのまま右へ抜けさせ、抜けきってから DB をコミットする。
+  // 定量タスクは完了とは限らない（進捗モーダルが開くだけ）ので、その場に戻す。
   const handleSwipeRight = () => {
-    if (completed) {
-      // handleCheck と同じ二重実行ガード。こちらは抜けきるまで待つぶん再入しやすい。
-      if (uncompleteInFlight.current) return;
-      uncompleteInFlight.current = true;
-      haptic('select');
-      markSwipedAway(task.id);
-      window.setTimeout(
-        () => {
-          uncompleteTask(task.id)
-            .catch(() => {
-              swipeCloseRef.current();
-              showToast('保存に失敗しました', 'error');
-            })
-            .finally(() => {
-              uncompleteInFlight.current = false;
-            });
-        },
-        prefersReducedMotion() ? 0 : FLY_OUT_MS,
-      );
-      return;
-    }
     if (openQuantModal()) return;
     // 未完了のサブタスクが残っている場合、カードは飛ばさずその場に戻してから確認する
     // （commitRightBehavior が 'spring' なので useSwipeAction 側が既に戻している）。
@@ -296,15 +217,14 @@ export function TaskCard({
       setConfirmComplete(true);
       return;
     }
-    markSwipedAway(task.id); // 完了群へ再マウントされる側で「右から入る」演出に使う
     startCompletion(prefersReducedMotion() ? 0 : FLY_OUT_MS, false, () => swipeCloseRef.current());
   };
 
   // 「延期」は単発タスクのリマインダーだけを先送りする操作なので、
   //  - 繰り返しタスク: reminder_time が周期境界から導出されるため出さない（taskRepo.snoozeTask）
-  //  - リマインダー無し / 完了済み: 先送りする対象が無い
+  //  - リマインダー無し: 先送りする対象が無い
   // ぶんだけ左パネルが 1 段（削除のみ）に減る。
-  const canSnooze = !completed && task.recurrence_rule === null && task.reminder_time !== null;
+  const canSnooze = task.recurrence_rule === null && task.reminder_time !== null;
   const leftPanelWidth = actionLabelWidth * (canSnooze ? 2 : 1);
 
   const swipe = useSwipeAction({
@@ -313,7 +233,7 @@ export function TaskCard({
     //  - 未完了の定量タスク: 進捗モーダルが開くだけで、完了するとは限らない
     //  - 未完了の子が残るタスク: 確認ダイアログが開く。キャンセルされうる
     commitRightBehavior:
-      !completed && (task.type === 'quantitative' || hasUnfinishedSubtasks) ? 'spring' : 'fly',
+      task.type === 'quantitative' || hasUnfinishedSubtasks ? 'spring' : 'fly',
     leftPanelWidth,
     disabled: isDragging,
   });
@@ -330,14 +250,13 @@ export function TaskCard({
   // 左スワイプ = 削除。ソフト削除なので確認ダイアログではなく取り消しトーストで受ける。
   // カードは左へ抜けさせてから書き込む（右スワイプの完了と同じ流儀）。
   const handleSwipeDelete = () => {
-    const previousStatus = task.status === 'completed' ? 'completed' : 'active';
     swipe.flyOut('left');
     window.setTimeout(() => {
       void deleteTask(task.id)
         .then(() => {
           showToast('削除しました', 'info', {
             durationMs: UNDO_TOAST_MS,
-            action: { label: '取り消す', onAction: () => void restoreTask(task.id, previousStatus) },
+            action: { label: '取り消す', onAction: () => void restoreTask(task.id, 'active') },
           });
         })
         .catch(() => {
@@ -363,14 +282,13 @@ export function TaskCard({
       {...dragHandleProps}
       ref={setRootRef}
       data-task-id={task.id}
-      data-flip-skip={flyIn ? 'true' : undefined}
       style={dragStyle}
       className={[
         'relative rounded-[14px] shadow-card dark:shadow-none',
         // 横はスワイプで使うのでブラウザに渡さない。縦スクロールは従来どおり。
         'touch-pan-y',
-        // 切り抜きはスワイプ中と登場アニメ中だけ。常時付けると三点メニューのドロップダウンが切れる。
-        swipe.visible || flyIn ? 'overflow-hidden' : '',
+        // 切り抜きはスワイプ中だけ。常時付けると三点メニューのドロップダウンが切れる。
+        swipe.visible ? 'overflow-hidden' : '',
         // ドラッグ中は少し持ち上げて掴んでいる感を出す（他カードより前面へ）
         isDragging ? 'z-10 opacity-80 shadow-lg' : '',
       ].join(' ')}
@@ -380,15 +298,12 @@ export function TaskCard({
       {/* アクション層は必ず「ずれている方向の片方だけ」を敷く。左右を同時に敷くと、
           カード面が大きくずれたときに両方が露出し、押しても何も起きない領域ができる。 */}
 
-      {/* 右スワイプ = 完了 / 未完了に戻す。iOS はハプティクスが鳴らないため、
+      {/* 右スワイプ = 完了。iOS はハプティクスが鳴らないため、
           しきい値到達はアイコンの拡大（視覚）で必ず伝える。 */}
       {swipe.visible && swipe.direction === 'right' && (
         <div
           aria-hidden
-          className={[
-            'absolute inset-0 flex items-center rounded-[14px]',
-            completed ? 'bg-slate-600 dark:bg-slate-700' : 'bg-brand-600 dark:bg-brand-500',
-          ].join(' ')}
+          className="absolute inset-0 flex items-center rounded-[14px] bg-brand-600 dark:bg-brand-500"
         >
           <span
             className={[
@@ -397,12 +312,8 @@ export function TaskCard({
               swipe.armed ? 'scale-110' : 'scale-100',
             ].join(' ')}
           >
-            {completed ? (
-              <RotateCcw className="h-5 w-5" strokeWidth={2.5} />
-            ) : (
-              <Check className="h-5 w-5" strokeWidth={2.5} />
-            )}
-            <span className="text-[0.8125rem] font-medium">{completed ? '未完了に戻す' : '完了'}</span>
+            <Check className="h-5 w-5" strokeWidth={2.5} />
+            <span className="text-[0.8125rem] font-medium">完了</span>
           </span>
         </div>
       )}
@@ -462,14 +373,7 @@ export function TaskCard({
           静止時は transform を残さない（内側の fixed 要素の containing block が変わるため）。 */}
       <div
         ref={swipe.surfaceRef}
-        onAnimationEnd={(e) => {
-          // チェックの pop / draw も同じ要素まで上がってくるので名前で選ぶ。
-          if (e.animationName === 'task-fly-in') setFlyIn(false);
-        }}
-        className={[
-          'relative rounded-[14px] bg-white dark:bg-[#1c1c1e] py-3.5 px-4',
-          flyIn ? 'task-fly-in' : '',
-        ].join(' ')}
+        className="relative rounded-[14px] bg-white dark:bg-[#1c1c1e] py-3.5 px-4"
       >
         {/* パネルが開いている間は、カード面へのタップを「閉じる」に振り替える
             （ずれた位置のチェックや期限ピルを誤って押させない）。 */}
@@ -487,17 +391,11 @@ export function TaskCard({
             390px 幅で期限つきのタスクだと 100px 程度まで狭くなり、その列にチェックリストを
             入れると 1〜2 文字ごとに折り返して読めない。 */}
         <div className="flex items-start gap-3">
-          {/* 完了タスクはチェック＋本文だけを薄くする。メニュー／ダイアログには波及させない */}
-          <div
-            className={[
-              'flex items-start gap-3 min-w-0 flex-1 transition-opacity duration-300',
-              completed ? 'opacity-60' : 'opacity-100',
-            ].join(' ')}
-          >
+          <div className="flex items-start gap-3 min-w-0 flex-1">
             {/* 丸チェックボックス（アクセント色） */}
             <button
               type="button"
-              aria-label={showChecked ? '未完了に戻す' : '完了にする'}
+              aria-label="完了にする"
               onTouchStart={stopCardDrag}
               onClick={handleCheck}
               onAnimationEnd={() => setAnimateCheck(false)}
@@ -528,12 +426,7 @@ export function TaskCard({
 
             {/* 本文 */}
             <div className="min-w-0 flex-1">
-              <div
-                className={[
-                  'text-[0.9375rem] leading-snug break-words',
-                  completed ? 'text-slate-400 dark:text-slate-500' : 'text-slate-900 dark:text-slate-100',
-                ].join(' ')}
-              >
+              <div className="text-[0.9375rem] leading-snug break-words text-slate-900 dark:text-slate-100">
                 {task.title}
               </div>
 
@@ -596,7 +489,6 @@ export function TaskCard({
                 'mt-0.5 shrink-0 self-start inline-flex items-center gap-0.5 rounded-full py-0.5 pl-1.5 pr-0.5',
                 'text-[0.75rem] tabular-nums whitespace-nowrap transition-colors',
                 'text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800',
-                completed ? 'opacity-60' : '',
               ].join(' ')}
             >
               {doneCount}/{subtasks.length}
@@ -619,7 +511,6 @@ export function TaskCard({
                   'mt-0.5 shrink-0 self-start inline-flex items-center gap-1 rounded-full px-2 py-0.5',
                   'text-[0.75rem] tabular-nums whitespace-nowrap',
                   dueToneClass,
-                  completed ? 'opacity-60' : '',
                 ].join(' ')}
               >
                 <CalendarClock aria-hidden className="h-3 w-3 shrink-0" />
@@ -642,7 +533,6 @@ export function TaskCard({
                   "before:absolute before:-inset-y-1.5 before:-inset-x-0.5 before:content-['']",
                   dueToneClass,
                   dueToneHoverClass,
-                  completed ? 'opacity-60' : '',
                 ].join(' ')}
               >
                 <CalendarClock aria-hidden className="h-3 w-3 shrink-0" />
@@ -744,14 +634,8 @@ export function TaskCard({
             ].join(' ')}
           >
             <div className="overflow-hidden">
-              {/* pl-9 = チェックボックス（h-6 w-6）+ gap-3。本文の左端に揃える。
-                  完了タスクは 1 行目のチェック＋本文と同じく薄くする。 */}
-              <div
-                className={[
-                  'pl-9 transition-opacity duration-300',
-                  completed ? 'opacity-60' : 'opacity-100',
-                ].join(' ')}
-              >
+              {/* pl-9 = チェックボックス（h-6 w-6）+ gap-3。本文の左端に揃える。 */}
+              <div className="pl-9">
                 {/* 畳んでいる間も DOM に残る（閉じる側もアニメーションさせるため）ので、
                     expanded を渡して中のボタンを tab 順から外させる。 */}
                 <SubtaskList

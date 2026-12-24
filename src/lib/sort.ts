@@ -37,18 +37,20 @@ export function taskOrderKey(t: Task): number {
 }
 
 /**
- * プロジェクト内のタスク表示順。
- *  - active: effective（sort_order ?? created_at）の降順。手動ドラッグで並べ替え可能、
- *    新規タスクは常に最上部（createTask が最大 effective より大きい値を割り当てる）。
- *  - completed: updated_at の降順。最新完了が未完了の直下、最初に完了したタスクが最下部。
- *  - active は常に completed より上。
+ * 一覧に出す行か。出すのは「未完了のタスク」と「削除されていないメモ」
+ * （旧版で完了にされたメモも出す。status だけで絞るとどの画面にも出なくなる）。
+ * 完了したタスクは完了済み画面に出る。
+ */
+export function isListedRow(t: Task): boolean {
+  if (t.kind === 'memo') return t.status !== 'deleted';
+  return t.kind == null && t.status === 'active';
+}
+
+/**
+ * プロジェクト内の一覧の行と表示順。
+ * effective（sort_order ?? created_at）の降順。手動ドラッグで並べ替え可能、
+ * 新規タスクは常に最上部（createTask が最大 effective より大きい値を割り当てる）。
  */
 export function sortTasksInGroup(tasks: Task[]): Task[] {
-  const active = tasks
-    .filter((t) => t.status === 'active')
-    .sort((a, b) => taskOrderKey(b) - taskOrderKey(a));
-  const completed = tasks
-    .filter((t) => t.status === 'completed')
-    .sort((a, b) => b.updated_at - a.updated_at);
-  return [...active, ...completed];
+  return tasks.filter(isListedRow).sort((a, b) => taskOrderKey(b) - taskOrderKey(a));
 }

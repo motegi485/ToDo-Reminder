@@ -1,17 +1,11 @@
 import { NavLink } from 'react-router-dom';
-import { ListTodo, BarChart2, Settings } from 'lucide-react';
-
-const items = [
-  { to: '/', icon: ListTodo, label: 'リスト' },
-  { to: '/report', icon: BarChart2, label: 'レポート' },
-  { to: '/settings', icon: Settings, label: '設定' },
-];
+import { NAV_ITEMS, navIconProps } from './navItems';
 
 export function BottomNav() {
   return (
     <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-t border-slate-200 dark:border-slate-800 safe-bottom">
-      <ul className="grid grid-cols-3">
-        {items.map(({ to, icon: Icon, label }) => (
+      <ul className="grid grid-cols-4">
+        {NAV_ITEMS.map(({ to, icon: Icon, label }) => (
           <li key={to}>
             <NavLink
               to={to}
@@ -25,8 +19,10 @@ export function BottomNav() {
                 ].join(' ')
               }
             >
-              <Icon className="h-[1.375rem] w-[1.375rem]" />
-              <span>{label}</span>
+              <span className="flex" {...navIconProps(to)}>
+                <Icon className="h-[1.375rem] w-[1.375rem]" />
+              </span>
+              <span className="whitespace-nowrap">{label}</span>
             </NavLink>
           </li>
         ))}

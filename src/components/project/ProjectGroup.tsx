@@ -16,7 +16,6 @@ import {
   sortableKeyboardCoordinates,
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
-import { TaskCard } from '@/components/task/TaskCard';
 import { SortableTaskCard } from '@/components/task/SortableTaskCard';
 import { SortableMemoCard } from '@/components/memo/SortableMemoCard';
 import { CardErrorFallback } from '@/components/task/CardErrorFallback';
@@ -86,14 +85,11 @@ export function ProjectGroup({ name, tasks, onEdit, isFirstGroup, variant = 'acc
 
   const isUncategorized = name === null;
 
-  // active は effective 降順（手動並べ替え可）、completed は達成順（最初の完了が最下部）に並べる。
-  // メモは常に active なので、タスクと混ざったまま同じ並べ替え空間に入る。
-  const ordered = sortTasksInGroup(tasks);
-  const activeTasks = ordered.filter((t) => t.status === 'active');
-  const completedTasks = ordered.filter((t) => t.status === 'completed');
-  // 見出しの「完了/全体」はタスクだけを数える。メモは完了の概念を持たないため、
-  // 分母に入れると分数が読めなくなる（メモしか無いグループが 0/3 に見える）。
-  const taskCount = tasks.filter((t) => !isMemo(t)).length;
+  // 一覧に出す行（未完了のタスクとメモ）を effective 降順（手動並べ替え可）に並べる。
+  // メモはタスクと混ざったまま同じ並べ替え空間に入る。完了したタスクは出さない。
+  const activeTasks = sortTasksInGroup(tasks);
+  // 見出しの「残り N」はタスクだけを数える。メモは完了の概念を持たない。
+  const remaining = activeTasks.filter((t) => !isMemo(t)).length;
   const sortedActiveIds = activeTasks.map((t) => t.id);
   const activeIdsKey = sortedActiveIds.join('|');
 
@@ -132,14 +128,10 @@ export function ProjectGroup({ name, tasks, onEdit, isFirstGroup, variant = 'acc
     void reorderTask(active.id as string, aboveId, belowId).catch(() => setOverrideActiveIds(null));
   };
 
-  // 完了で沈む等の非ドラッグ変化のみ FLIP で補間する。
+  // 完了で抜ける等の非ドラッグ変化のみ FLIP で補間する。
   // ドラッグ中〜ドロップ確定（override が生きている間）は @dnd-kit の settle に一任し、
   // FLIP を止めて transform の奪い合い・二重アニメを避ける。
-  useFlipReorder(
-    listRef,
-    [...displayActiveIds, ...completedTasks.map((t) => t.id)],
-    !isDragging && overrideActiveIds === null,
-  );
+  useFlipReorder(listRef, displayActiveIds, !isDragging && overrideActiveIds === null);
 
   const effectiveOpen = variant === 'filtered' ? true : open;
 
@@ -175,8 +167,8 @@ export function ProjectGroup({ name, tasks, onEdit, isFirstGroup, variant = 'acc
           <h2 className="flex min-w-0 flex-1 items-center gap-1.5 text-[1.375rem] font-bold tracking-tight">
             {nameContent}
             <span className="flex-1" />
-            <span className="text-sm font-normal text-slate-400 dark:text-slate-500">
-              {completedTasks.length}/{taskCount}
+            <span className="text-sm font-normal text-slate-500 dark:text-slate-400">
+              残り {remaining}
             </span>
           </h2>
         ) : (
@@ -192,9 +184,7 @@ export function ProjectGroup({ name, tasks, onEdit, isFirstGroup, variant = 'acc
               className={`h-5 w-5 shrink-0 text-slate-400 dark:text-slate-500 transition-transform duration-200 ${open ? 'rotate-180' : ''}`}
             />
             <span className="flex-1" />
-            <span className="text-sm text-slate-400 dark:text-slate-500">
-              {completedTasks.length}/{taskCount}
-            </span>
+            <span className="text-sm text-slate-500 dark:text-slate-400">残り {remaining}</span>
           </button>
         )}
 
@@ -236,8 +226,13 @@ export function ProjectGroup({ name, tasks, onEdit, isFirstGroup, variant = 'acc
 
       {effectiveOpen && (
         <div ref={listRef} className="space-y-2.5">
-          {/* active のみドラッグ並べ替え可。DndContext/SortableContext は DOM を描かないので
-              listRef 直下は data-task-id を持つカード群のまま（FLIP 無傷）。completed はその外。 */}
+          {activeTasks.length === 0 && (
+            <p className="flex h-10 items-center border-t border-slate-300 px-0.5 text-sm text-slate-600 dark:border-slate-700 dark:text-slate-400">
+              未完了のタスクはありません
+            </p>
+          )}
+          {/* DndContext/SortableContext は DOM を描かないので、listRef 直下は data-task-id を持つ
+              カード群のまま（FLIP 無傷）。 */}
           <DndContext
             sensors={sensors}
             collisionDetection={closestCenter}
@@ -266,16 +261,6 @@ export function ProjectGroup({ name, tasks, onEdit, isFirstGroup, variant = 'acc
               ))}
             </SortableContext>
           </DndContext>
-          {completedTasks.map((t) => (
-            <ErrorBoundary
-              key={t.id}
-              label={`card:${t.id}`}
-              resetKey={String(t.updated_at)}
-              fallback={(_e, reset) => <CardErrorFallback task={t} onRetry={reset} />}
-            >
-              <TaskCard task={t} onEdit={onEdit} />
-            </ErrorBoundary>
-          ))}
         </div>
       )}
 

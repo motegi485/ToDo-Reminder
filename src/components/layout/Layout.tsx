@@ -6,15 +6,15 @@ import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
 
 /**
  * 画面全体が落ちたときの受け皿。**設定画面への導線を必ず残す**のが目的で、
- * ここへ辿り着けないと再同期もデータ管理もできず、ユーザーには復旧手段が無くなる。
+ * ここへ辿り着けないと再同期もできず、ユーザーには復旧手段が無くなる。
  */
 function PageErrorFallback(reset: () => void) {
   return (
     <div className="mx-auto max-w-md space-y-4 py-16 text-center">
       <h1 className="text-lg font-semibold">画面を表示できませんでした</h1>
       <p className="text-sm text-slate-500 dark:text-slate-400">
-        データは端末に残っています。再読み込みで直らない場合は、設定から同期や
-        データの整理をお試しください。
+        データは端末に残っています。再読み込みで直らない場合は、設定から同期を
+        お試しください。
       </p>
       <div className="flex flex-wrap justify-center gap-2">
         <button

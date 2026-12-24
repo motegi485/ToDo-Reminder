@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { ListTodo } from 'lucide-react';
 import { FAB } from '@/components/ui/FAB';
 import { TaskFormDialog } from '@/components/task/TaskFormDialog';
@@ -11,6 +11,9 @@ import { EmptyState } from '@/components/task/EmptyState';
 import { SortMenu } from '@/components/task/SortMenu';
 import { useProjectGroups } from '@/hooks/useProjects';
 import { isExpanded, pruneProjectStates, toggleExpanded } from '@/lib/projectExpansion';
+import { db } from '@/lib/db';
+import { isPeriodElapsed } from '@/lib/recurrence';
+import { isListedRow } from '@/lib/sort';
 import { isMemo, type Task } from '@/types';
 
 export default function ListPage() {
@@ -59,6 +62,8 @@ export default function ListPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedExists]);
 
+  const navigate = useNavigate();
+
   // 通知タップのディープリンク（/?task=<id>）: 該当タスクのグループを特定し、
   // 「すべて」表示中は従来どおりそのグループを展開、絞り込み中はそのプロジェクトへ
   // チップを切り替える（filtered は常時展開のため toggleExpanded は不要）。
@@ -87,7 +92,9 @@ export default function ListPage() {
     const tryFocus = (): boolean => {
       const currentGroups = groupsRef.current;
       if (!currentGroups) return false;
-      const group = currentGroups.find((g) => g.tasks.some((t) => t.id === focusTaskId));
+      const group = currentGroups.find((g) =>
+        g.tasks.some((t) => t.id === focusTaskId && isListedRow(t)),
+      );
       if (!group) return false;
 
       const currentSelection = selectedRef.current;
@@ -111,30 +118,43 @@ export default function ListPage() {
     // ReferenceError で query の除去とフォーカスが両方とも完了しない。
     let pollId: number | undefined;
     let timeoutId: number | undefined;
+    // 終了後・後片付け後に、DB の読み出し結果で画面を動かさないための印。
+    let done = false;
 
-    const finish = () => {
+    const stop = () => {
+      done = true;
       if (pollId !== undefined) window.clearInterval(pollId);
       if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+    };
+    const finish = () => {
+      stop();
       setSearchParams({}, { replace: true });
     };
 
-    if (tryFocus()) {
-      finish();
-      return;
-    }
+    // 一覧に無い id が完了済みのタスクなら、完了済み画面へ置き換える。
+    // 周期が明けた繰り返しはまもなく未完了に戻るので、移らずに待つ。
+    const attempt = async () => {
+      if (done) return;
+      if (tryFocus()) {
+        finish();
+        return;
+      }
+      const row = await db.tasks.get(focusTaskId).catch(() => undefined);
+      if (done || !row || row.status !== 'completed' || row.kind != null) return;
+      const rule = row.recurrence_rule;
+      if (rule && isPeriodElapsed(row.updated_at, Date.now(), rule.type)) return;
+      stop();
+      navigate(`/done?task=${encodeURIComponent(focusTaskId)}`, { replace: true });
+    };
 
     // タスクがまだ手元にない（読込中、または他端末発の通知で未同期）場合、
     // 短い間隔で再試行する。他端末で削除済みなど恒久的に見つからない場合に
     // 備えてタイムアウトで諦め、パラメータだけは必ず外す。
-    pollId = window.setInterval(() => {
-      if (tryFocus()) finish();
-    }, 500);
+    pollId = window.setInterval(() => void attempt(), 500);
     timeoutId = window.setTimeout(finish, 20000);
+    void attempt();
 
-    return () => {
-      window.clearInterval(pollId);
-      window.clearTimeout(timeoutId);
-    };
+    return stop;
     // groups は groupsRef、selected は selectedRef 経由で参照するため依存に含めない
     // （focusTaskId のみで開始・再開。20秒ポーリングを選択切替のたびに再起動させないため）。
     // eslint-disable-next-line react-hooks/exhaustive-deps

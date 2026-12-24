@@ -7,7 +7,8 @@ import {
   reviveUpdatedAt,
 } from './recurrence';
 import { ensurePushedFrom, scheduleSync } from './sync';
-import { taskOrderKey } from './sort';
+import { isListedRow, taskOrderKey } from './sort';
+import { emitCompletion, type CompletionEvent } from './completionEvents';
 import { normalizeColor } from './taskColors';
 import { projectNameError } from './validation';
 import { migrateProjectState } from './projectExpansion';
@@ -137,17 +138,23 @@ function buildTask(input: TaskInput, base?: Task): Task {
 }
 
 /**
- * プロジェクト内 active の最大 effective + 1 と now の大きい方を返す（active が無ければ now）。
- * 新規タスクを常に最上部へ置くための sort_order。null プロジェクトも扱えるよう、
+ * プロジェクト内で一覧に出る行（未完了のタスクとメモ）。旧版で完了にされたメモも一覧に
+ * 出るので、status の索引ではなく isListedRow で絞る。null プロジェクトも扱えるよう、
  * where('project_name').equals(null) は使えないためメモリフィルタで集める。
+ */
+async function listedRows(projectName: string | null): Promise<Task[]> {
+  return db.tasks.filter((t) => t.project_name === projectName && isListedRow(t)).toArray();
+}
+
+/**
+ * プロジェクト内で一覧に出る行の最大 effective + 1 と now の大きい方を返す（行が無ければ now）。
+ * 新規タスクを常に最上部へ置くための sort_order。
  *
- * メモも status='active' としてこの並び空間を共有する（一覧で混在するため、
- * 新規のメモも新規タスクと同じく最上部に来るのが自然）。memoRepo からも使う。
+ * メモもこの並び空間を共有する（一覧で混在するため、新規のメモも新規タスクと同じく
+ * 最上部に来るのが自然）。memoRepo からも使う。
  */
 export async function topSortOrder(projectName: string | null): Promise<number> {
-  const actives = (await db.tasks.where('status').equals('active').toArray()).filter(
-    (t) => t.project_name === projectName,
-  );
+  const actives = await listedRows(projectName);
   const maxEff = actives.length > 0 ? Math.max(...actives.map(taskOrderKey)) : -Infinity;
   return Math.max(Date.now(), maxEff + 1);
 }
@@ -339,7 +346,7 @@ export async function reorderTask(
   // 注意: このトランザクション内に非 Dexie の await を足さないこと（途中オートコミットで破損する）。
   await db.transaction('rw', db.tasks, async () => {
     const moving = await db.tasks.get(movedId);
-    if (!moving || moving.status !== 'active') return;
+    if (!moving || !isListedRow(moving)) return;
     const above = aboveId ? await db.tasks.get(aboveId) : undefined;
     const below = belowId ? await db.tasks.get(belowId) : undefined;
 
@@ -375,9 +382,9 @@ async function renumberActive(
   aboveId: string | null,
   belowId: string | null,
 ): Promise<void> {
-  const actives = (await db.tasks.where('status').equals('active').toArray())
-    .filter((t) => t.project_name === projectName)
-    .sort((a, b) => taskOrderKey(b) - taskOrderKey(a)); // 現在の表示順（降順）
+  const actives = (await listedRows(projectName)).sort(
+    (a, b) => taskOrderKey(b) - taskOrderKey(a), // 現在の表示順（降順）
+  );
   const moving = actives.find((t) => t.id === movedId);
   if (!moving) return;
   const rest = actives.filter((t) => t.id !== movedId);
@@ -444,7 +451,7 @@ async function markCompleted(task: Task, now: number): Promise<Task> {
 
 export async function completeTask(id: string): Promise<Task> {
   let result: Task = null as unknown as Task;
-  let changed = false;
+  let before: Task | null = null;
   await db.transaction('rw', db.tasks, db.completions, async () => {
     const existing = await db.tasks.get(id);
     if (!existing) throw new Error(`Task ${id} not found`);
@@ -454,9 +461,12 @@ export async function completeTask(id: string): Promise<Task> {
       return;
     }
     result = await markCompleted(existing, Date.now());
-    changed = true;
+    before = existing;
   });
-  if (changed) scheduleSync();
+  if (before) {
+    scheduleSync();
+    emitCompletion({ before, after: result });
+  }
   return result;
 }
 
@@ -530,6 +540,8 @@ async function setArchivedAt(id: string, archivedAt: number | null): Promise<Tas
  */
 export async function toggleSubtask(taskId: string, subtaskId: string): Promise<Task | null> {
   let result: Task | null = null;
+  // この操作で完了になったときだけ入る（知らせ用）。
+  let completion: CompletionEvent | null = null;
   await db.transaction('rw', db.tasks, db.completions, async () => {
     const existing = await db.tasks.get(taskId);
     if (!existing) return;
@@ -543,6 +555,7 @@ export async function toggleSubtask(taskId: string, subtaskId: string): Promise<
 
     if (existing.status === 'active' && isAllSubtasksDone(next)) {
       result = await markCompleted(updated, now);
+      completion = { before: existing, after: result };
       return;
     }
     if (existing.status === 'completed' && isAllSubtasksDone(list) && !isAllSubtasksDone(next)) {
@@ -558,6 +571,7 @@ export async function toggleSubtask(taskId: string, subtaskId: string): Promise<
     result = updated;
   });
   if (result) scheduleSync();
+  if (completion) emitCompletion(completion);
   return result;
 }
 
@@ -719,6 +733,7 @@ async function removeLatestCompletion(taskId: string): Promise<void> {
 
 export async function setQuantitativeValue(id: string, value: number): Promise<Task | null> {
   let task: Task | null = null;
+  let completion: CompletionEvent | null = null;
   await db.transaction('rw', db.tasks, db.completions, async () => {
     const existing = await db.tasks.get(id);
     if (!existing || existing.type !== 'quantitative' || existing.target_value === null) return;
@@ -727,6 +742,7 @@ export async function setQuantitativeValue(id: string, value: number): Promise<T
     if (sanitized >= existing.target_value && existing.status === 'active') {
       // 目標到達による自動完了。完了ログの扱いは明示的な完了と同じにする（markCompleted に閉じる）。
       task = await markCompleted({ ...existing, current_value: sanitized }, now);
+      completion = { before: existing, after: task };
     } else {
       task = { ...existing, current_value: sanitized, updated_at: now };
       // 完了済みを目標未満へ下げたら未完了へ戻す。自動完了のちょうど逆操作で、
@@ -741,6 +757,7 @@ export async function setQuantitativeValue(id: string, value: number): Promise<T
     }
   });
   if (task) scheduleSync();
+  if (completion) emitCompletion(completion);
   return task;
 }
 
