@@ -99,6 +99,11 @@ export interface Task {
   // アーカイブした時刻。null / undefined = していない。
   // status が 'active' の行に値が残っていても意味を持たない。
   archived_at?: number | null;
+  // **端末だけの項目。サーバーへは送らない**（送信の直前に sync.ts が取り除く）。
+  // サーバーから受け取ったときの updated_at。今の updated_at と等しければ「受け取ったまま、
+  // 端末で変更していない行」で、照合で消してよい・送り直さなくてよいと判断できる
+  // （src/lib/reconcile.ts）。書いてよいのは受信の取り込みだけ。
+  synced_updated_at?: number;
 }
 
 /**

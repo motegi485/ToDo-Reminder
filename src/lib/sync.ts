@@ -3,6 +3,7 @@ import { storage } from '@/lib/storage';
 import { api, ApiError } from '@/lib/api';
 import { subscribePush } from '@/lib/notifyClient';
 import { showToast } from '@/components/ui/Toast';
+import { confirmedVersions, idsToPurge, isConfirmed, missingFromServer } from '@/lib/reconcile';
 import type { Task } from '@/types';
 
 // 1 リクエストに載せるタスク数。サーバー側も同じ粒度でクエリを分割するが、
@@ -42,6 +43,20 @@ async function withRetry<T>(fn: () => Promise<T>, attempts = PUSH_RETRY_ATTEMPTS
     }
   }
   throw lastErr;
+}
+
+/**
+ * 受信した行に「この版をサーバーから受け取った」印を付ける。`updated_at` は必ず進めて編集する
+ * 約束なので、端末で一度でも変更すると 2 つの値は食い違う（src/lib/reconcile.ts の isConfirmed）。
+ */
+function asConfirmed(serverTask: Task): Task {
+  return { ...serverTask, synced_updated_at: serverTask.updated_at };
+}
+
+/** 端末だけの項目を取り除く。サーバーへ送る行は必ずここを通す。 */
+function toPayload(task: Task): Task {
+  const { synced_updated_at: _localOnly, ...payload } = task;
+  return payload;
 }
 
 /** push の結果集計。HTTP が 200 でも「1 件も書けていない」ことがあるため全項目を返す。 */
@@ -85,7 +100,7 @@ async function pushInChunks(
     invalid: 0,
   };
   for (let i = 0; i < sorted.length; i += PUSH_CHUNK_SIZE) {
-    const chunk = sorted.slice(i, i + PUSH_CHUNK_SIZE);
+    const chunk = sorted.slice(i, i + PUSH_CHUNK_SIZE).map(toPayload);
     const res = await withRetry(() => api.syncPush(syncCode, chunk, previousSyncCode));
     outcome.accepted += res.accepted ?? 0;
     outcome.conflicts += res.conflicts?.length ?? 0;
@@ -115,33 +130,59 @@ function isStillCurrentCode(syncCode: string): boolean {
 
 /**
  * @param full true なら pull カーソルを無視して全量を取り直す（push が conflicts を返したとき）。
+ * @param reconcile true なら全量を取り直し、サーバーに無い行をローカルから消す（照合）。
+ *   サーバーの掃除は期限切れの行を記録なしで物理削除するので、差分では消えたことが届かない。
+ * @returns 応答を取り込んだら true。同期コードが変わっていて捨てたら false。
  */
-async function pull(syncCode: string, { full = false }: { full?: boolean } = {}): Promise<void> {
-  const lastSyncedAt = full ? 0 : storage.getLastSyncedAt();
+async function pull(
+  syncCode: string,
+  { full = false, reconcile = false }: { full?: boolean; reconcile?: boolean } = {},
+): Promise<boolean> {
+  // **必ず要求を出す前に控える。** 後に取ると、要求の後に別タブが作って送り、受信まで終えた行を
+  // 「応答に無い = サーバーに無い」と誤って消す。
+  const confirmed = reconcile
+    ? confirmedVersions(await db.tasks.where('sync_code').equals(syncCode).toArray())
+    : null;
+  const lastSyncedAt = full || reconcile ? 0 : storage.getLastSyncedAt();
   const { tasks: serverTasks, cursor } = await api.syncPull(syncCode, lastSyncedAt);
 
   let applied = false;
+  // 取り込みと削除は 1 つのトランザクション。途中で失敗したら両方とも巻き戻り、カーソルも進めない。
+  // 注意: このトランザクション内に非 Dexie の await を足さないこと（途中オートコミットで破損する）。
   await db.transaction('rw', db.tasks, async () => {
     if (!isStillCurrentCode(syncCode)) return;
-    applied = true;
-    for (const serverTask of serverTasks) {
-      const local = await db.tasks.get(serverTask.id);
-      // 同値（updated_at が 1ms も違わない別編集）はサーバーを勝ちにする。
-      // サーバーの LWW は同値を受理して上書きするので、ここで `>=` にしてローカルを
-      // 残すと、2 端末が同じミリ秒に別の値を書いたとき互いに自分の値を持ち続け、
-      // 以後どちらかがそのタスクを編集するまで永久に収束しない（full pull でも直らない）。
-      if (local && local.updated_at > serverTask.updated_at) continue;
-      await db.tasks.put(serverTask);
+    const locals = await db.tasks.bulkGet(serverTasks.map((t) => t.id));
+    // 同値（updated_at が 1ms も違わない別編集）はサーバーを勝ちにする。
+    // サーバーの LWW は同値を受理して上書きするので、ここで `>=` にしてローカルを
+    // 残すと、2 端末が同じミリ秒に別の値を書いたとき互いに自分の値を持ち続け、
+    // 以後どちらかがそのタスクを編集するまで永久に収束しない（full pull でも直らない）。
+    //
+    // 同値の行も含め、置き換えた行はサーバーの内容そのものなので「確認済みの版」になる。
+    // ローカルのほうが新しくて残した行には印を付けない（未送信のまま守られる）。
+    const incoming = serverTasks.filter((serverTask, i) => {
+      const local = locals[i];
+      return !(local && local.updated_at > serverTask.updated_at);
+    });
+    await db.tasks.bulkPut(incoming.map(asConfirmed));
+
+    if (confirmed) {
+      const candidates = missingFromServer(confirmed, serverTasks.map((t) => t.id));
+      const purge = idsToPurge(confirmed, await db.tasks.bulkGet(candidates));
+      // 完了ログ（completions）は消さない。レポートはタスクの行が消えても残す。
+      await db.tasks.bulkDelete(purge);
+      // ここ（全量を受け取った直後）で、足りないプロジェクトの印を作る（後の段階で足す）。
     }
+    applied = true;
   });
 
   if (!applied) {
     console.warn('[sync] discarded a pull response for a sync code that is no longer current');
-    return;
+    return false;
   }
   // lastSyncedAt はサーバー採番の server_seq ウォーターマーク（pull 専用カーソル）。
   // 全量 pull でも返る cursor は「実在する最大 seq」なので、そのまま保存してよい。
   storage.setLastSyncedAt(cursor);
+  return true;
 }
 
 /**
@@ -152,7 +193,12 @@ async function push(
   since: number,
 ): Promise<{ skipped: number; conflicts: number }> {
   const allTasks = await db.tasks.where('sync_code').equals(syncCode).toArray();
-  const changed = allTasks.filter((t) => t.updated_at > since);
+  // 受け取ったまま変更していない行は送り返さない。時計が進んだ端末から受け取った行や、
+  // 復活処理がカーソルを戻した範囲の行は `updated_at > since` に掛かるので、これが無いと、
+  // サーバーの掃除が消した行を、何も編集していない端末が古い内容で作り直してしまう。
+  // 復活（ensurePushedFrom）で書いた行は updated_at が進んでいるので、ここでは止まらない。
+  // 同期コードの切替は全行を送る必要があり、この関数を通らない（pushInChunks を直接呼ぶ）。
+  const changed = allTasks.filter((t) => t.updated_at > since && !isConfirmed(t));
   if (changed.length === 0) return { skipped: 0, conflicts: 0 };
 
   const { skipped, conflicts } = await pushInChunks(syncCode, changed);
@@ -291,11 +337,21 @@ let syncInFlight: Promise<void> | null = null;
 let syncRerunRequested = false;
 
 /**
+ * 照合の要求。受信に成功するまで残すので、オフラインや通信の失敗で照合できなかった回の分は、
+ * 次の同期（`online`・5 分ごと・編集後）が引き継ぐ。
+ */
+let reconcileRequested = false;
+
+/**
  * 同期を 1 回行う。実行中・待機中に呼ばれた分は 1 回にまとめ、いま走っている回が
  * 終わった直後にもう 1 回だけ走らせる（その間の編集を取りこぼさないため）。
  * 返す Promise は、まとめた分も含めて同期が一段落したときに解決する。
+ *
+ * @param reconcile true なら受信を全量で行い、サーバーに無い行をローカルから消す。
+ *   アプリを開いたとき（起動・前面復帰）と「今すぐ同期」が使う。
  */
-export function runSync(): Promise<void> {
+export function runSync({ reconcile = false }: { reconcile?: boolean } = {}): Promise<void> {
+  if (reconcile) reconcileRequested = true;
   if (syncInFlight) {
     syncRerunRequested = true;
     return syncInFlight;
@@ -363,9 +419,22 @@ async function runSyncOnce(): Promise<void> {
   // 差分 pull だけでは、その行を既に pull 済み（server_seq ≦ カーソル）のとき二度と届かず、
   // 時計がずれた端末ではサーバーに拒否された値を持ち続けて永久に食い違う（2026-11-02 に再現）。
   // conflicts は「他端末の編集との競合」か「時計ずれ」でしか出ないので、通常は発生しない。
+  // conflicts による全量 pull では照合しない（照合するのは要求があった回だけ）。
+  //
+  // push だけが失敗した回も照合する。送れていない行は「確認済みの版」にならないので消えない。
   const pullResult = isNotAllowed(pushResult)
     ? pushResult
-    : await step(() => pull(syncCode, { full: pushConflicts > 0 }));
+    : await step(async () => {
+        const reconcile = reconcileRequested;
+        // 先に下ろし、取り込めなければ戻す。受信中に来た新しい要求は残り、続く回が処理する。
+        reconcileRequested = false;
+        let applied = false;
+        try {
+          applied = await pull(syncCode, { full: pushConflicts > 0, reconcile });
+        } finally {
+          if (reconcile && !applied) reconcileRequested = true;
+        }
+      });
 
   if (pushResult.ok && pullResult.ok) {
     const now = Date.now();
@@ -488,7 +557,7 @@ async function switchSyncCodeExclusive(newSyncCode: string): Promise<SwitchSyncC
 
   const { tasks: serverTasks, cursor } = await api.syncPull(newSyncCode, 0);
 
-  const merged = serverTasks.filter((t) => t.status !== 'deleted');
+  const merged = serverTasks.filter((t) => t.status !== 'deleted').map(asConfirmed);
 
   try {
     await db.tasks.bulkPut(merged);

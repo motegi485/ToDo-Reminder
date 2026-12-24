@@ -63,7 +63,7 @@ export function SyncStatusCard() {
   const handleSyncNow = async () => {
     setBusy(true);
     try {
-      await runSync();
+      await runSync({ reconcile: true });
     } catch {
       /* runSync は内部で握り潰すが、念のため busy を戻せるようにしておく */
     } finally {

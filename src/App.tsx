@@ -41,7 +41,9 @@ export default function App() {
         return;
       }
       lastVisibleSyncAt = Date.now();
-      const synced = runSync().catch(() => {});
+      // 開いたときは全量を受け取り、サーバーの掃除で消えた行をこの端末からも消す（照合）。
+      // 5 分ごと・オンライン復帰時の同期は差分のまま。失敗した照合の要求はそれらが引き継ぐ。
+      const synced = runSync({ reconcile: true }).catch(() => {});
       const timeout = new Promise((resolve) => setTimeout(resolve, SYNC_BEFORE_REVIVE_WAIT_MS));
       void Promise.race([synced, timeout]).then(run);
     };
