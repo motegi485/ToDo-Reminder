@@ -50,10 +50,11 @@ export const LIMITS = {
   COMPLETED_RETENTION_DAYS: 30,
   /**
    * 完了済みの削除を始める日時。これより前は何も消さない。
-   * **いまは仮の日付。** 本番への反映日が決まったら、反映日 + 30 日に差し替える。
+   * 2027-01-24 0:00 JST（本番への反映日 2026-12-25 の 30 日後。反映より前からある完了タスクの
+   * 猶予）。最初に消すのは、同じ日の 12:00 JST の掃除になる。
    * `src/lib/constants.ts` と 2 か所を同じ値にする。
    */
-  COMPLETED_PURGE_START_MS: Date.UTC(2099, 0, 1),
+  COMPLETED_PURGE_START_MS: Date.UTC(2027, 0, 23, 15),
 
   /**
    * 1 リクエストで受け付けるタスク件数。`chunk.ts` の CHUNK_SIZE と同値にする。

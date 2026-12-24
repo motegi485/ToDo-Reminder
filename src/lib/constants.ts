@@ -25,9 +25,10 @@ export const CONSTANTS = {
   REMINDER_MIN_LEAD_TIME_MIN: 5,
   // 完了したタスクを残す日数と、削除を始める日時（これより前は何も消さない）。
   // **workers/lib/constants.ts の LIMITS の同名の値と同値に保つこと。**
-  // 開始日はいまは仮の日付。本番への反映日が決まったら、反映日 + 30 日に 2 か所とも差し替える。
+  // 開始日は 2027-01-24 0:00 JST（本番への反映日 2026-12-25 の 30 日後。反映より前からある
+  // 完了タスクの猶予）。変えるときは 2 か所とも同じ値にする。
   COMPLETED_RETENTION_DAYS: 30,
-  COMPLETED_PURGE_START_MS: Date.UTC(2099, 0, 1),
+  COMPLETED_PURGE_START_MS: Date.UTC(2027, 0, 23, 15),
   SYNC_INTERVAL_MS: 5 * 60 * 1000,
   LOCAL_NOTIFY_INTERVAL_MS: 30 * 1000,
   PROJECT_RESERVED_KEY: '__UNCATEGORIZED__',
