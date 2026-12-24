@@ -11,7 +11,7 @@ import { ensureProjectMark } from './projectMarks';
 import { renameWrites } from './projectRows';
 import { ensurePushedFrom, scheduleSync } from './sync';
 import { isListedRow, taskOrderKey } from './sort';
-import { emitCompletion, holdDeparture, type CompletionEvent } from './completionEvents';
+import { holdDeparture } from './completionEvents';
 import { normalizeColor } from './taskColors';
 import { projectNameError } from './validation';
 import { migrateProjectState } from './projectExpansion';
@@ -448,7 +448,8 @@ async function markCompleted(task: Task, now: number): Promise<Task> {
 
 export async function completeTask(id: string): Promise<Task> {
   let result: Task = null as unknown as Task;
-  let before: Task | null = null;
+  // この操作で完了になったか。ならなかったら退場の控えを取り下げる。
+  let completed = false;
   const release = holdDeparture(id);
   await db.transaction('rw', db.tasks, db.completions, async () => {
     const existing = await db.tasks.get(id);
@@ -459,48 +460,13 @@ export async function completeTask(id: string): Promise<Task> {
       return;
     }
     result = await markCompleted(existing, Date.now());
-    before = existing;
+    completed = true;
   }).catch((err) => {
     release();
     throw err;
   });
-  if (before) {
-    scheduleSync();
-    emitCompletion({ before, after: result });
-  } else {
-    release();
-  }
-  return result;
-}
-
-/**
- * 完了の「元に戻す」。`before`（完了前の行）の内容へ戻し、`updated_at` だけを現在時刻にする。
- *
- * 今の行の `updated_at` が `after`（完了直後の行）と違えば、その後に編集や同期の取り込みが
- * あったので何もしない。`uncompleteTask` と違い、サブタスクのチェックは完了前のまま残る。
- */
-export async function undoCompletion(before: Task, after: Task): Promise<Task | null> {
-  // 完了の前後の組でなければ何もしない（違う組を渡されると、過去の完了ログを消してしまう）。
-  if (before.id !== after.id || before.status !== 'active' || after.status !== 'completed') return null;
-  let result: Task | null = null;
-  await db.transaction('rw', db.tasks, db.completions, async () => {
-    const existing = await db.tasks.get(after.id);
-    if (!existing || existing.updated_at !== after.updated_at) return;
-    const task: Task = {
-      ...before,
-      // 通知が出ている間に同期コードを切り替えても、行を前のコードの名義に戻さない。
-      sync_code: existing.sync_code,
-      // 完了前の行にキーが無くても null を明示する。省略すると、完了時に送った値が
-      // サーバーに残る（I-17）。
-      completed_at: before.completed_at ?? null,
-      archived_at: before.archived_at ?? null,
-      updated_at: Date.now(),
-    };
-    await db.tasks.put(task);
-    await removeLatestCompletion(after.id);
-    result = task;
-  });
-  if (result) scheduleSync();
+  if (completed) scheduleSync();
+  else release();
   return result;
 }
 
@@ -545,8 +511,7 @@ async function setArchivedAt(id: string, archivedAt: number | null): Promise<Tas
  */
 export async function toggleSubtask(taskId: string, subtaskId: string): Promise<Task | null> {
   let result: Task | null = null;
-  // この操作で完了になったときだけ入る（知らせ用）。
-  let completion: CompletionEvent | null = null;
+  let completed = false;
   const release = holdDeparture(taskId);
   await db.transaction('rw', db.tasks, db.completions, async () => {
     const existing = await db.tasks.get(taskId);
@@ -561,7 +526,7 @@ export async function toggleSubtask(taskId: string, subtaskId: string): Promise<
 
     if (existing.status === 'active' && isAllSubtasksDone(next)) {
       result = await markCompleted(updated, now);
-      completion = { before: existing, after: result };
+      completed = true;
       return;
     }
     if (existing.status === 'completed' && isAllSubtasksDone(list) && !isAllSubtasksDone(next)) {
@@ -580,8 +545,7 @@ export async function toggleSubtask(taskId: string, subtaskId: string): Promise<
     throw err;
   });
   if (result) scheduleSync();
-  if (completion) emitCompletion(completion);
-  else release();
+  if (!completed) release();
   return result;
 }
 
@@ -743,7 +707,7 @@ async function removeLatestCompletion(taskId: string): Promise<void> {
 
 export async function setQuantitativeValue(id: string, value: number): Promise<Task | null> {
   let task: Task | null = null;
-  let completion: CompletionEvent | null = null;
+  let completed = false;
   const release = holdDeparture(id);
   await db.transaction('rw', db.tasks, db.completions, async () => {
     const existing = await db.tasks.get(id);
@@ -753,7 +717,7 @@ export async function setQuantitativeValue(id: string, value: number): Promise<T
     if (sanitized >= existing.target_value && existing.status === 'active') {
       // 目標到達による自動完了。完了ログの扱いは明示的な完了と同じにする（markCompleted に閉じる）。
       task = await markCompleted({ ...existing, current_value: sanitized }, now);
-      completion = { before: existing, after: task };
+      completed = true;
     } else {
       task = { ...existing, current_value: sanitized, updated_at: now };
       // 完了済みを目標未満へ下げたら未完了へ戻す。自動完了のちょうど逆操作で、
@@ -771,8 +735,7 @@ export async function setQuantitativeValue(id: string, value: number): Promise<T
     throw err;
   });
   if (task) scheduleSync();
-  if (completion) emitCompletion(completion);
-  else release();
+  if (!completed) release();
   return task;
 }
 

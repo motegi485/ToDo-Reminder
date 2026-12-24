@@ -1,4 +1,5 @@
 import { BarChart2, CircleCheckBig, ListTodo, Settings } from 'lucide-react';
+import type { FlightTarget } from '@/lib/completionFlight';
 
 /** 下のナビ（BottomNav）とサイドバー（Sidebar）で共有する項目。 */
 export const NAV_ITEMS = [
@@ -9,9 +10,11 @@ export const NAV_ITEMS = [
 ];
 
 /**
- * 項目のアイコンの入れ物に付ける属性。完了済みのアイコンには `data-completed-bin` を付ける
- * （完了したカードが吸い込まれる先として探す）。
+ * 項目のアイコンの入れ物に付ける属性。吸い込みの行き先として探す（completionFlight.ts）。
+ * 完了したカードは「完了済み」へ、未完了に戻したカードは「リスト」へ吸い込まれる。
  */
-export function navIconProps(to: string): { 'data-completed-bin'?: true } {
-  return to === '/done' ? { 'data-completed-bin': true } : {};
+export function navIconProps(to: string): { 'data-flight-target'?: FlightTarget } {
+  if (to === '/done') return { 'data-flight-target': 'done' };
+  if (to === '/') return { 'data-flight-target': 'list' };
+  return {};
 }

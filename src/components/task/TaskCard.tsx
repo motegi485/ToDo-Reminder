@@ -22,18 +22,13 @@ import { SnoozeSheet } from './SnoozeSheet';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { completeTask, deleteTask, restoreTask, setQuantitativeValue } from '@/lib/taskRepo';
 import { endDeparture } from '@/lib/completionEvents';
-import { scheduleFlight } from '@/lib/completionFlight';
+import { CHECK_SHOWN_MS, CHECK_SHOWN_REDUCED_MS, scheduleFlight } from '@/lib/completionFlight';
 import { showToast } from '@/components/ui/Toast';
 import { haptic } from '@/hooks/useHaptic';
 import { FLY_OUT_MS, useSwipeAction } from '@/hooks/useSwipeAction';
 import { prefersReducedMotion } from '@/lib/motion';
 import { formatDuePill, formatReminderAbsolute, formatReminderOffset } from '@/lib/format';
 import type { Task } from '@/types';
-
-// 完了のチェックを見せてから、カードを一覧から外すまでの時間。
-const CHECK_SHOWN_MS = 380;
-// 「動きを減らす」設定では吸い込みを出さないので、短くする。
-const CHECK_SHOWN_REDUCED_MS = 200;
 
 // 削除の取り消しトーストの表示時間。既定の 3 秒より長くして押す余裕を作る。
 const UNDO_TOAST_MS = 5000;
@@ -79,7 +74,7 @@ export function TaskCard({
   const [showQuantModal, setShowQuantModal] = useState(false);
   const [completionDraft, setCompletionDraft] = useState('');
   // 完了を書き込んでいる間の楽観表示。書き込む前の版を持ち、行が新しくなったら効かなくなる
-  // （完了の後は departing が引き継ぐ。元に戻したときに残らない）。
+  // （完了の後は departing が引き継ぐ。未完了に戻ったときに残らない）。
   const [pendingVersion, setPendingVersion] = useState<number | null>(null);
   const pending = pendingVersion === task.updated_at;
   const [animateCheck, setAnimateCheck] = useState(false);
@@ -184,13 +179,13 @@ export function TaskCard({
     }
     const shownMs = reduced ? CHECK_SHOWN_REDUCED_MS : swiped.current ? 0 : CHECK_SHOWN_MS;
     const cancel = scheduleFlight({
-      id: task.id,
+      target: 'done',
       surface,
       delayMs: Math.max(0, checkedAt.current + shownMs - performance.now()),
       leave: () => endDeparture(task.id),
     });
     return () => {
-      // カードが残ったまま退場でなくなった（元に戻した）ときのために、見た目と控えも戻す。
+      // カードが残ったまま退場でなくなった（同期で未完了に戻った）ときのために、見た目と控えも戻す。
       cancel();
       checkedAt.current = null;
       swiped.current = false;

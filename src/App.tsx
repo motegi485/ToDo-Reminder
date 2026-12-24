@@ -1,13 +1,11 @@
 import { useEffect } from 'react';
 import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { Layout } from '@/components/layout/Layout';
-import { showToast, ToastContainer } from '@/components/ui/Toast';
+import { ToastContainer } from '@/components/ui/Toast';
 import { MobilePwaGuide } from '@/components/ui/MobilePwaGuide';
 import { fireDueLocalNotifications } from '@/lib/offlineNotify';
 import { subscribePush } from '@/lib/notifyClient';
-import { reviveRecurringTasks, undoCompletion } from '@/lib/taskRepo';
-import { subscribeCompletions } from '@/lib/completionEvents';
-import { cancelFlight } from '@/lib/completionFlight';
+import { reviveRecurringTasks } from '@/lib/taskRepo';
 import { markProjectsWithoutSync, runSync } from '@/lib/sync';
 import { CONSTANTS } from '@/lib/constants';
 import ListPage from '@/pages/ListPage';
@@ -20,8 +18,6 @@ import CompletedPage from '@/pages/CompletedPage';
 const SYNC_BEFORE_REVIVE_WAIT_MS = 4000;
 // 前面復帰のたびに同期すると、タブを行き来するだけで pull が増える。間隔を空ける。
 const VISIBLE_SYNC_MIN_INTERVAL_MS = 60 * 1000;
-// 完了の「元に戻す」を出しておく時間。
-const UNDO_COMPLETION_TOAST_MS = 5000;
 
 export default function App() {
   useEffect(() => {
@@ -105,30 +101,6 @@ export default function App() {
       clearInterval(intervalId);
     };
   }, []);
-
-  // この端末の操作で完了になったら「元に戻す」を出す。
-  useEffect(
-    () =>
-      subscribeCompletions(({ before, after }) => {
-        showToast('完了にしました', 'info', {
-          key: 'completion',
-          durationMs: UNDO_COMPLETION_TOAST_MS,
-          action: {
-            label: '元に戻す',
-            onAction: () =>
-              void undoCompletion(before, after)
-                .then((restored) => {
-                  // 完了の後に行が変わっていた（同期の取り込み、アーカイブなど）ときは戻さない。
-                  if (!restored) showToast('元に戻せませんでした（完了の後に変更されています）', 'warn');
-                  // 吸い込みの途中なら写しを消す（カードは一覧の元の位置に戻る）。
-                  else cancelFlight(after.id);
-                })
-                .catch(() => showToast('保存に失敗しました', 'error')),
-          },
-        });
-      }),
-    [],
-  );
 
   return (
     <BrowserRouter>

@@ -1,8 +1,9 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { Archive, Trash2 } from 'lucide-react';
 import { accentForTask } from './accentColor';
-import { archiveTask, deleteTask, restoreTask, unarchiveTask, uncompleteTask } from '@/lib/taskRepo';
+import { archiveTask, deleteTask, restoreTask, unarchiveTask } from '@/lib/taskRepo';
 import { daysUntilPurge } from '@/lib/completedRetention';
+import { CHECK_SHOWN_MS, CHECK_SHOWN_REDUCED_MS, scheduleFlight } from '@/lib/completionFlight';
 import { CONSTANTS } from '@/lib/constants';
 import { showToast } from '@/components/ui/Toast';
 import { haptic } from '@/hooks/useHaptic';
@@ -29,11 +30,29 @@ interface Props {
   archived: boolean;
   /** 残り日数を出すか（一度も同期に成功していない端末では出さない）。 */
   showDays: boolean;
+  /** チェックを外した後か（保存中と、一覧から外れるまでの間）。 */
+  reopened: boolean;
+  /** 未完了への保存が済み、画面から外れる途中か。true になったら「リスト」のアイコンへ吸い込ませる。 */
+  departing: boolean;
+  /** チェックを外した。保存は呼び出し側が行う。 */
+  onReopen: (task: Task) => void;
+  /** 吸い込みが始まった。行を一覧から外す。 */
+  onDeparted: (id: string) => void;
 }
 
-export function CompletedRow({ task, archived, showDays }: Props) {
+export function CompletedRow({
+  task,
+  archived,
+  showDays,
+  reopened,
+  departing,
+  onReopen,
+  onDeparted,
+}: Props) {
   const accent = accentForTask(task);
   const busy = useRef(false);
+  // チェックを外した時刻。
+  const reopenedAt = useRef(0);
   // アクションラベルの実幅(px)。文字サイズ設定で変わるため実測する。
   const [actionLabelWidth, setActionLabelWidth] = useState(0);
   const measureActionLabel = useCallback((el: HTMLSpanElement | null) => {
@@ -46,12 +65,11 @@ export function CompletedRow({ task, archived, showDays }: Props) {
   swipeCloseRef.current = swipe.close;
 
   /** 書き込みの二重実行を防ぎつつ実行する。 */
-  const run = async (write: () => Promise<unknown>, done?: () => void) => {
-    if (busy.current) return;
+  const run = async (write: () => Promise<unknown>) => {
+    if (busy.current || reopened) return;
     busy.current = true;
     try {
       await write();
-      done?.();
     } catch {
       showToast('保存に失敗しました', 'error');
     } finally {
@@ -60,12 +78,26 @@ export function CompletedRow({ task, archived, showDays }: Props) {
   };
 
   const handleReopen = () => {
+    if (busy.current || reopened) return;
     haptic('select');
-    void run(
-      () => uncompleteTask(task.id),
-      () => showToast('未完了に戻しました', 'info', { key: 'reopened' }),
-    );
+    reopenedAt.current = performance.now();
+    onReopen(task);
   };
+
+  // 退場: チェックが外れたところを見せてから、カード面の写しを飛ばして一覧から外す（TaskCard と同じ）。
+  useLayoutEffect(() => {
+    const surface = swipe.surfaceRef.current;
+    if (!departing || !surface) return;
+    const shownMs = prefersReducedMotion() ? CHECK_SHOWN_REDUCED_MS : CHECK_SHOWN_MS;
+    return scheduleFlight({
+      target: 'list',
+      surface,
+      delayMs: Math.max(0, reopenedAt.current + shownMs - performance.now()),
+      leave: () => onDeparted(task.id),
+    });
+    // swipe は毎レンダー作り直されるが surfaceRef は不変。onDeparted は state の更新だけを行う。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [departing, task.id]);
 
   const handleSwipeDelete = () => {
     swipe.flyOut('left');
@@ -116,6 +148,8 @@ export function CompletedRow({ task, archived, showDays }: Props) {
       className={[
         'relative touch-pan-y rounded-[14px] shadow-card dark:shadow-none',
         swipe.visible ? 'overflow-hidden' : '',
+        // 戻した後は、一覧から外れるまで操作を受け付けない
+        reopened ? 'pointer-events-none' : '',
       ].join(' ')}
     >
       <div
@@ -166,23 +200,40 @@ export function CompletedRow({ task, archived, showDays }: Props) {
             onClick={handleReopen}
             className="-m-[10px] flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full active:scale-90"
           >
-            <span className={`flex h-6 w-6 items-center justify-center rounded-full ${accent.bg}`}>
-              <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 text-white" aria-hidden>
-                <path
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  d="M3 8.5l3 3 7-7"
-                />
-              </svg>
+            <span
+              // 吸い込みで、写しが縮んでいく芯（completionFlight.ts）
+              data-completion-dot
+              className={[
+                'flex h-6 w-6 items-center justify-center rounded-full border-2',
+                'transition-[background-color,border-color]',
+                reopened
+                  ? `${accent.border} bg-transparent task-cb-pop`
+                  : `${accent.bg} border-transparent`,
+              ].join(' ')}
+            >
+              {!reopened && (
+                <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 shrink-0 text-white" aria-hidden>
+                  <path
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    d="M3 8.5l3 3 7-7"
+                  />
+                </svg>
+              )}
             </span>
           </button>
         )}
 
         <div className="min-w-0 flex-1 py-2">
-          <div className="break-words text-[0.9375rem] leading-snug text-slate-600 dark:text-slate-300">
+          <div
+            className={[
+              'break-words text-[0.9375rem] leading-snug transition-colors duration-300',
+              reopened ? 'text-slate-900 dark:text-slate-100' : 'text-slate-600 dark:text-slate-300',
+            ].join(' ')}
+          >
             {task.title}
           </div>
           <div

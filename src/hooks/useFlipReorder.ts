@@ -4,7 +4,7 @@ import { prefersReducedMotion } from '@/lib/motion';
 
 const SLIDE_MS = 420;
 const SLIDE_EASE = 'cubic-bezier(.2,.7,.3,1)';
-// 完了したカードが飛び立ったときは、少し待ってから詰める。
+// カードが吸い込みで飛び立ったときは、少し待ってから詰める。
 const AFTER_FLIGHT_DELAY_MS = 140;
 
 interface Tops {

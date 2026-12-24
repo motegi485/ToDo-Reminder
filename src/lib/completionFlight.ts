@@ -1,12 +1,18 @@
-// 完了したカードの写しを作り、「完了済み」のアイコンへ吸い込ませる処理
+// カードの写しを作り、行き先のナビのアイコンへ吸い込ませる処理
 // （project_knowledge/requirements/completed-tasks.md 6.3）。座標は suckGeometry.ts。
+// 完了したカードは「完了済み」へ、未完了に戻したカードは「リスト」へ向かう。
 //
-// 完了の保存とは独立している。ここで何が起きても（途中で画面を移る、写しを作れない）、
+// 保存とは独立している。ここで何が起きても（途中で画面を移る、写しを作れない）、
 // 失われるのは演出だけ。
 import { prefersReducedMotion } from './motion';
 import { SUCK_MS, SUCK_STEPS, suckPose, type SuckPlan, type SuckPose } from './suckGeometry';
 
-// 置き場のアイコンは、粒が消えた後もこの時間だけ戻りの動きを続ける。
+/** チェックの変化を見せてから、カードを一覧から外すまでの時間(ms)。 */
+export const CHECK_SHOWN_MS = 380;
+/** 「動きを減らす」設定では吸い込みを出さないので、短くする。 */
+export const CHECK_SHOWN_REDUCED_MS = 200;
+
+// 行き先のアイコンは、粒が消えた後もこの時間だけ戻りの動きを続ける。
 const BIN_TAIL_MS = 220;
 // finish が来ないとき（裏に回った画面など）に片づけるまでの余裕。
 const FINISH_GRACE_MS = 200;
@@ -15,8 +21,11 @@ const LAYER_Z = '35';
 // カード面の rounded-[14px] と同値。
 const CARD_RADIUS = 14;
 
+/** 行き先のアイコン。navItems.ts が data-flight-target に付ける。 */
+export type FlightTarget = 'done' | 'list';
+
 export interface FlightRequest {
-  id: string;
+  target: FlightTarget;
   /** 写しの元になるカード面。 */
   surface: HTMLElement;
   /** この時間だけ待ってから飛ばす(ms)。 */
@@ -30,13 +39,8 @@ interface Job extends FlightRequest {
   ready: boolean;
 }
 
-interface Flight {
-  id: string;
-  abort: () => void;
-}
-
 const jobs: Job[] = [];
-let active: Flight | null = null;
+let flying = false;
 let holds = 0;
 
 /** カードを一覧から外して写しを飛ばす予約をする。戻り値を呼ぶと、飛ぶ前なら取り消す。 */
@@ -48,12 +52,6 @@ export function scheduleFlight(request: FlightRequest): () => void {
   }, request.delayMs);
   jobs.push(job);
   return () => drop(job);
-}
-
-/** 完了を元に戻したとき: 予約を取り消し、飛んでいる写しを消す。 */
-export function cancelFlight(id: string): void {
-  jobs.filter((j) => j.id === id).forEach(drop);
-  if (active?.id === id) active.abort();
 }
 
 /** 並べ替えの間は、カードを一覧から外さずに待つ。戻り値を呼ぶと再開する。 */
@@ -73,7 +71,7 @@ export function flightsHeld(): boolean {
 }
 
 export function isFlying(): boolean {
-  return active !== null;
+  return flying;
 }
 
 function drop(job: Job): void {
@@ -84,12 +82,12 @@ function drop(job: Job): void {
 
 /** 用意のできたものから 1 件ずつ飛ばす。前の写しが着くまで、次のカードは一覧で待つ。 */
 function pump(): void {
-  while (active === null && holds === 0) {
+  while (!flying && holds === 0) {
     const job = jobs.find((j) => j.ready);
     if (!job) return;
     drop(job);
     try {
-      active = launch(job);
+      flying = launch(job);
     } catch (err) {
       console.error(err);
     }
@@ -97,15 +95,15 @@ function pump(): void {
   }
 }
 
-/** 写しを作って動かす。作れないとき（吸い込み先が無い、動きを減らす設定など）は null。 */
-function launch({ id, surface }: Job): Flight | null {
+/** 写しを作って動かす。作れないとき（吸い込み先が無い、動きを減らす設定など）は false。 */
+function launch({ target, surface }: Job): boolean {
   if (prefersReducedMotion() || !surface.isConnected || typeof surface.animate !== 'function') {
-    return null;
+    return false;
   }
-  const bin = findBin();
+  const bin = findBin(target);
   const dot = surface.querySelector<HTMLElement>('[data-completion-dot]');
   const card = surface.getBoundingClientRect();
-  if (!bin || !dot || card.width === 0 || card.height === 0) return null;
+  if (!bin || !dot || card.width === 0 || card.height === 0) return false;
 
   const dotRect = dot.getBoundingClientRect();
   const binRect = bin.getBoundingClientRect();
@@ -143,7 +141,7 @@ function launch({ id, surface }: Job): Flight | null {
   play(ghost.dot.el, (s) => ({
     opacity: (ghost.dot.opacity + (1 - ghost.dot.opacity) * s.dot).toFixed(3),
   }));
-  const swell = swellBin(bin);
+  swellBin(bin);
 
   let done = false;
   const end = () => {
@@ -151,23 +149,17 @@ function launch({ id, surface }: Job): Flight | null {
     done = true;
     window.clearTimeout(timer);
     ghost.stage.remove();
-    active = null;
+    flying = false;
     pump();
   };
   const timer = window.setTimeout(end, SUCK_MS + FINISH_GRACE_MS);
   flight.onfinish = end;
-  return {
-    id,
-    abort: () => {
-      swell.cancel();
-      end();
-    },
-  };
+  return true;
 }
 
-/** 表示されているほうのナビの「完了済み」アイコン。画面の外なら null。 */
-function findBin(): HTMLElement | null {
-  for (const el of document.querySelectorAll<HTMLElement>('[data-completed-bin]')) {
+/** 表示されているほうのナビの、行き先のアイコン。画面の外なら null。 */
+function findBin(target: FlightTarget): HTMLElement | null {
+  for (const el of document.querySelectorAll<HTMLElement>(`[data-flight-target="${target}"]`)) {
     const r = el.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) continue; // 表示されていないほうのナビ
     if (r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth && r.bottom <= window.innerHeight) {
@@ -180,11 +172,11 @@ function findBin(): HTMLElement | null {
 let binBusyUntil = 0;
 
 /**
- * 置き場のアイコンを、粒が届くところで一度だけふくらませて戻す（弾ませない）。
+ * 行き先のアイコンを、粒が届くところで一度だけふくらませて戻す（弾ませない）。
  * 続けて飛ばしたときは、前の戻りが終わってから始める（重ねると途中の大きさから跳ぶ）。
  * 始まりを遅らせても、ふくらむ時刻は変わらない。
  */
-function swellBin(bin: HTMLElement): Animation {
+function swellBin(bin: HTMLElement): void {
   const total = SUCK_MS + BIN_TAIL_MS;
   const now = performance.now();
   const lead = Math.min(BIN_TAIL_MS, Math.max(0, binBusyUntil - now));
@@ -192,7 +184,7 @@ function swellBin(bin: HTMLElement): Animation {
   const at = (ratio: number) => (ratio * total - lead) / (total - lead);
   // 下のナビの、選択中のタブと同じ色（brand-600 / ダークは brand-300）。
   const color = document.documentElement.classList.contains('dark') ? '#8FBEB9' : '#3D7C77';
-  return bin.animate(
+  bin.animate(
     [
       { transform: 'scale(1)', offset: 0 },
       { transform: 'scale(1)', offset: at(0.5), easing: 'ease-out' },

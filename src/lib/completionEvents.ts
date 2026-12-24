@@ -1,45 +1,11 @@
-// この端末の操作でタスクが未完了 → 完了になったときの知らせと、一覧からの退場
+// この端末の操作でタスクが未完了 → 完了になったときの、一覧からの退場
 // （project_knowledge/requirements/completed-tasks.md 6.3）。
 //
-// 出すのは taskRepo の completeTask / toggleSubtask / setQuantitativeValue だけ。
-// 同期の取り込みはこれらを通らないので、他の端末の完了では知らせも退場も起きない。
-import type { Task } from '@/types';
-
-export interface CompletionEvent {
-  /** 完了前の行。「元に戻す」（undoCompletion）でこの内容へ戻す。 */
-  before: Task;
-  /** 完了直後の行。 */
-  after: Task;
-}
-
-type Listener = (event: CompletionEvent) => void;
-
-const listeners = new Set<Listener>();
-
-/** 購読する。戻り値を呼ぶと解除する。 */
-export function subscribeCompletions(listener: Listener): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-}
-
-/** 保存が確定した後に呼ぶ。受け口の例外は保存の失敗として扱わせない。 */
-export function emitCompletion(event: CompletionEvent): void {
-  for (const listener of listeners) {
-    try {
-      listener(event);
-    } catch (err) {
-      console.error(err);
-    }
-  }
-}
-
-/* ---------- 退場中 ---------- */
-
+// 控えるのは taskRepo の completeTask / toggleSubtask / setQuantitativeValue だけ。
+// 同期の取り込みはこれらを通らないので、他の端末の完了では退場は起きない。
+//
 // 一覧は、ここに控えた id の行を、完了になっても同じ位置に残して「退場中」として描く。
-// 一覧（live query）の再描画と完了の知らせはどちらが先か決まっていないので、
-// 保存の**前**に控えておき、完了にならなければ取り下げる。
+// 一覧（live query）は保存が確定するとすぐ描き直すので、保存の**前**に控えておき、完了にならなければ取り下げる。
 //
 // 同じ行への操作が重なっても（サブタスクを続けて押すなど）、先に終わったほうが
 // 後の分を取り下げないように、件数で持つ。
