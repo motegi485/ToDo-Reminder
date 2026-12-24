@@ -7,21 +7,26 @@ import type { Task } from '@/types';
 interface Props {
   task: Task;
   onEdit?: (task: Task) => void;
+  /** 完了になり、一覧から外れるまでの間か（TaskCard へ渡す）。 */
+  departing: boolean;
 }
 
 /**
  * useSortable を呼ぶのはこの薄いラッパーに限定する（DndContext 外で使う TaskCard の他用途を壊さない）。
  * 中間 DOM ノードは挟まず、setNodeRef/transform/listeners を TaskCard の根 div（data-task-id 保持）に
- * 直接注入する → useFlipReorder の「listRef 直下の data-task-id」対応が保たれる。
+ * 直接注入する → useFlipReorder の「一覧の直下の data-task-id」対応が保たれる。
  */
-export function SortableTaskCard({ task, onEdit }: Props) {
+export function SortableTaskCard({ task, onEdit, departing }: Props) {
   const { setNodeRef, transform, transition, isDragging, attributes, listeners } = useSortable({
     id: task.id,
+    // まもなく消えるカードは、掴むことも、並べ替えの行き先にすることもできない。
+    disabled: departing,
   });
   return (
     <TaskCard
       task={task}
       onEdit={onEdit}
+      departing={departing}
       dragRef={setNodeRef}
       dragStyle={{
         // **Transform ではなく Translate を使う。** CSS.Transform.toString は

@@ -11,7 +11,7 @@ interface Props {
 /**
  * 1 枚のカードが描画に失敗したときの代わり。
  *
- * **`data-task-id` を保つこと。** `useFlipReorder` は `listRef` の直接の子からこの属性を
+ * **`data-task-id` を保つこと。** `useFlipReorder` は一覧の直接の子からこの属性を
  * 読む。無くてもクラッシュはしないが（`if (!id) continue` で飛ばされる）、その行だけ
  * 並べ替えアニメーションの基準から外れる。
  *

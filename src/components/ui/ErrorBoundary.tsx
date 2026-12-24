@@ -29,7 +29,7 @@ interface State {
  * ## 通常時に DOM を足さないこと
  *
  * `render()` は例外が無いあいだ `this.props.children` を**そのまま**返す。ラッパー要素を
- * 足すと `useFlipReorder` が壊れる（あちらは `listRef` の**直接の子**の `data-task-id` を
+ * 足すと `useFlipReorder` が壊れる（あちらは一覧（`data-flip-list`）の**直接の子**の `data-task-id` を
  * 読んでいるため、間に 1 段挟まると並べ替えアニメーションが効かなくなる）。
  * fallback を描くときだけ要素が現れる。
  */

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { ListTodo } from 'lucide-react';
 import { FAB } from '@/components/ui/FAB';
@@ -9,11 +9,14 @@ import { ProjectGroup, emitProjectStatesChanged } from '@/components/project/Pro
 import { ProjectChips, type Selection } from '@/components/project/ProjectChips';
 import { EmptyState } from '@/components/task/EmptyState';
 import { SortMenu } from '@/components/task/SortMenu';
+import { useFlipReorder } from '@/hooks/useFlipReorder';
 import { useProjectGroups } from '@/hooks/useProjects';
+import { useSortOrder } from '@/hooks/useSortOrder';
+import { getDepartures, subscribeDepartures } from '@/lib/completionEvents';
 import { isExpanded, pruneProjectStates, toggleExpanded } from '@/lib/projectExpansion';
 import { db } from '@/lib/db';
 import { isPeriodElapsed } from '@/lib/recurrence';
-import { isListedRow } from '@/lib/sort';
+import { isListedRow, sortTasksInGroup } from '@/lib/sort';
 import { isMemo, type Task } from '@/types';
 
 export default function ListPage() {
@@ -33,9 +36,12 @@ export default function ListPage() {
     setSelected(next);
   };
 
+  // この端末で完了にした直後の行。吸い込みが始まるまで、一覧の同じ位置に残す。
+  const departures = useSyncExternalStore(subscribeDepartures, getDepartures);
+
   // undefined = IndexedDB 読込中。空配列（本当にタスクなし）と区別し、
   // 起動時に EmptyState が一瞬表示されるのを防ぐ。
-  const groups = useProjectGroups();
+  const groups = useProjectGroups(departures);
   const loading = groups === undefined;
 
   // groups の参照は毎レンダー変わるため、effect の依存に含めず ref 経由で最新値を読む。
@@ -61,6 +67,19 @@ export default function ListPage() {
     // setSelectedSynced は毎レンダー再生成されるが中身は安定（selectedRef + setSelected のみ参照）。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedExists]);
+
+  const visibleGroups = (groups ?? []).filter(
+    (g) => selected.kind === 'all' || selected.name === g.name,
+  );
+  const { value: sortOrder } = useSortOrder();
+  const pageRef = useRef<HTMLDivElement>(null);
+  useFlipReorder(
+    pageRef,
+    JSON.stringify(
+      visibleGroups.map((g) => [g.name, ...sortTasksInGroup(g.tasks, departures).map((t) => t.id)]),
+    ),
+    JSON.stringify([selected, sortOrder]),
+  );
 
   const navigate = useNavigate();
 
@@ -189,8 +208,8 @@ export default function ListPage() {
   })();
 
   return (
-    <div className="space-y-4 pb-24">
-      <header className="flex items-center gap-3">
+    <div ref={pageRef} className="space-y-4 pb-24">
+      <header data-flip-id="header" className="flex items-center gap-3">
         <span
           aria-hidden="true"
           className="flex-none flex h-9 w-9 items-center justify-center rounded-xl
@@ -218,21 +237,17 @@ export default function ListPage() {
       {groups === undefined ? null : groups.length === 0 ? (
         <EmptyState />
       ) : (
-        groups.map((g, index) => {
-          const visible =
-            selected.kind === 'all' || (selected.kind === 'project' && selected.name === g.name);
-          if (!visible) return null;
-          return (
-            <ProjectGroup
-              key={g.name ?? '__null__'}
-              name={g.name}
-              tasks={g.tasks}
-              onEdit={handleEdit}
-              isFirstGroup={index === 0}
-              variant={selected.kind === 'all' ? 'accordion' : 'filtered'}
-            />
-          );
-        })
+        visibleGroups.map((g) => (
+          <ProjectGroup
+            key={g.name ?? '__null__'}
+            name={g.name}
+            tasks={g.tasks}
+            departures={departures}
+            onEdit={handleEdit}
+            isFirstGroup={g === groups[0]}
+            variant={selected.kind === 'all' ? 'accordion' : 'filtered'}
+          />
+        ))
       )}
 
       <FAB onClick={handleAdd} label="タスクまたはメモを追加" />

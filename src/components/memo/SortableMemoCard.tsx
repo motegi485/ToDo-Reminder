@@ -12,7 +12,7 @@ interface Props {
 /**
  * SortableTaskCard と同じ形。useSortable の戻り値を MemoCard の根 div
  * （data-task-id 保持）へ直接注入し、中間 DOM を挟まない
- * → useFlipReorder の「listRef 直下の data-task-id」対応が保たれる。
+ * → useFlipReorder の「一覧の直下の data-task-id」対応が保たれる。
  */
 export function SortableMemoCard({ memo, onEdit }: Props) {
   const { setNodeRef, transform, transition, isDragging, attributes, listeners } = useSortable({

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ChevronDown, Inbox, MoreVertical, Pencil } from 'lucide-react';
 import {
   DndContext,
@@ -21,15 +21,18 @@ import { SortableMemoCard } from '@/components/memo/SortableMemoCard';
 import { CardErrorFallback } from '@/components/task/CardErrorFallback';
 import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
 import { RenameProjectDialog } from './RenameProjectDialog';
-import { sortTasksInGroup } from '@/lib/sort';
+import { isDepartingRow, sortTasksInGroup } from '@/lib/sort';
 import { reorderTask } from '@/lib/taskRepo';
-import { useFlipReorder } from '@/hooks/useFlipReorder';
+import { finishFlips } from '@/hooks/useFlipReorder';
+import { holdFlights } from '@/lib/completionFlight';
 import { isExpanded, toggleExpanded } from '@/lib/projectExpansion';
 import { isMemo, type Task } from '@/types';
 
 interface Props {
   name: string | null;
   tasks: Task[];
+  /** 完了にした直後で、まだ一覧に残しておく行の id（completionEvents.ts）。 */
+  departures: ReadonlySet<string>;
   onEdit: (task: Task) => void;
   isFirstGroup: boolean;
   /** 'accordion'（既定・現行動作） | 'filtered'（常時展開・chevron 非表示） */
@@ -38,7 +41,14 @@ interface Props {
 
 const SYNC_EVENT = 'todo:project-states-changed';
 
-export function ProjectGroup({ name, tasks, onEdit, isFirstGroup, variant = 'accordion' }: Props) {
+export function ProjectGroup({
+  name,
+  tasks,
+  departures,
+  onEdit,
+  isFirstGroup,
+  variant = 'accordion',
+}: Props) {
   const [open, setOpen] = useState<boolean>(() => isExpanded(name));
   const [menuOpen, setMenuOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -47,7 +57,6 @@ export function ProjectGroup({ name, tasks, onEdit, isFirstGroup, variant = 'acc
   // スナップバック/二重アニメを防ぐ。DB 由来の並びが変わったら破棄する（下の effect で reconcile）。
   const [overrideActiveIds, setOverrideActiveIds] = useState<string[] | null>(null);
   const overrideBaseRef = useRef<string>('');
-  const listRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
   // マウス=8px ドラッグで即開始 / タッチ=200ms 長押しで開始（スクロール誤爆を避ける） / キーボード対応。
@@ -86,10 +95,12 @@ export function ProjectGroup({ name, tasks, onEdit, isFirstGroup, variant = 'acc
   const isUncategorized = name === null;
 
   // 一覧に出す行（未完了のタスクとメモ）を effective 降順（手動並べ替え可）に並べる。
-  // メモはタスクと混ざったまま同じ並べ替え空間に入る。完了したタスクは出さない。
-  const activeTasks = sortTasksInGroup(tasks);
+  // メモはタスクと混ざったまま同じ並べ替え空間に入る。完了したタスクは出さないが、
+  // この端末で完了にした直後の行だけは、吸い込みが始まるまで同じ位置に残る（退場中）。
+  const activeTasks = sortTasksInGroup(tasks, departures);
+  const isDeparting = (t: Task) => isDepartingRow(t, departures);
   // 見出しの「残り N」はタスクだけを数える。メモは完了の概念を持たない。
-  const remaining = activeTasks.filter((t) => !isMemo(t)).length;
+  const remaining = activeTasks.filter((t) => !isMemo(t) && !isDeparting(t)).length;
   const sortedActiveIds = activeTasks.map((t) => t.id);
   const activeIdsKey = sortedActiveIds.join('|');
 
@@ -121,17 +132,20 @@ export function ProjectGroup({ name, tasks, onEdit, isFirstGroup, variant = 'acc
     // 楽観的に即描画（この時点の DB 順をスナップショットして reconcile 基準にする）。
     overrideBaseRef.current = activeIdsKey;
     setOverrideActiveIds(newArr);
-    // moved は newArr[newIndex]。表示は降順なので above=1つ上(より大)、below=1つ下(より小)。
-    const aboveId = newIndex > 0 ? newArr[newIndex - 1] : null;
-    const belowId = newIndex < newArr.length - 1 ? newArr[newIndex + 1] : null;
+    // 表示は降順なので above=1つ上(より大)、below=1つ下(より小)。退場中の行は隣に数えない。
+    const staying = newArr.filter((id) => !isDeparting(activeById.get(id)!));
+    const at = staying.indexOf(active.id as string);
+    const aboveId = staying[at - 1] ?? null;
+    const belowId = staying[at + 1] ?? null;
     // 永続化に失敗したら楽観 override を捨てて DB の並び（＝元の順）へ戻す。
     void reorderTask(active.id as string, aboveId, belowId).catch(() => setOverrideActiveIds(null));
   };
 
-  // 完了で抜ける等の非ドラッグ変化のみ FLIP で補間する。
-  // ドラッグ中〜ドロップ確定（override が生きている間）は @dnd-kit の settle に一任し、
-  // FLIP を止めて transform の奪い合い・二重アニメを避ける。
-  useFlipReorder(listRef, displayActiveIds, !isDragging && overrideActiveIds === null);
+  // ドラッグ中〜ドロップ確定（override が生きている間）は @dnd-kit の settle に一任する。
+  // その間は一覧の補間（useFlipReorder）を止め、完了したカードも外さずに待たせて、
+  // transform の奪い合い・二重アニメを避ける。
+  const reordering = isDragging || overrideActiveIds !== null;
+  useLayoutEffect(() => (reordering ? holdFlights() : undefined), [reordering]);
 
   const effectiveOpen = variant === 'filtered' ? true : open;
 
@@ -152,6 +166,7 @@ export function ProjectGroup({ name, tasks, onEdit, isFirstGroup, variant = 'acc
 
   return (
     <section
+      data-flip-id={JSON.stringify(name)}
       className={
         variant === 'filtered'
           ? ''
@@ -225,18 +240,21 @@ export function ProjectGroup({ name, tasks, onEdit, isFirstGroup, variant = 'acc
       </div>
 
       {effectiveOpen && (
-        <div ref={listRef} className="space-y-2.5">
+        <div data-flip-list className="space-y-2.5">
           {activeTasks.length === 0 && (
             <p className="flex h-10 items-center border-t border-slate-300 px-0.5 text-sm text-slate-600 dark:border-slate-700 dark:text-slate-400">
               未完了のタスクはありません
             </p>
           )}
-          {/* DndContext/SortableContext は DOM を描かないので、listRef 直下は data-task-id を持つ
-              カード群のまま（FLIP 無傷）。 */}
+          {/* DndContext/SortableContext は DOM を描かないので、data-flip-list の直下は
+              data-task-id を持つカード群のまま（FLIP 無傷）。 */}
           <DndContext
             sensors={sensors}
             collisionDetection={closestCenter}
-            onDragStart={() => setIsDragging(true)}
+            onDragStart={() => {
+              finishFlips();
+              setIsDragging(true);
+            }}
             onDragEnd={handleDragEnd}
             onDragCancel={() => setIsDragging(false)}
           >
@@ -245,7 +263,7 @@ export function ProjectGroup({ name, tasks, onEdit, isFirstGroup, variant = 'acc
                   （丸チェック / コピーアイコン）で区別し、並べ替えは両方に効く。 */}
               {displayActive.map((t) => (
                 // カード 1 枚の例外で一覧ごと落とさない。境界は通常時 children を
-                // そのまま返すので、listRef 直下は data-task-id を持つカードのまま（FLIP 無傷）。
+                // そのまま返すので、一覧の直下は data-task-id を持つカードのまま（FLIP 無傷）。
                 <ErrorBoundary
                   key={t.id}
                   label={`card:${t.id}`}
@@ -255,7 +273,7 @@ export function ProjectGroup({ name, tasks, onEdit, isFirstGroup, variant = 'acc
                   {isMemo(t) ? (
                     <SortableMemoCard memo={t} onEdit={onEdit} />
                   ) : (
-                    <SortableTaskCard task={t} onEdit={onEdit} />
+                    <SortableTaskCard task={t} onEdit={onEdit} departing={isDeparting(t)} />
                   )}
                 </ErrorBoundary>
               ))}

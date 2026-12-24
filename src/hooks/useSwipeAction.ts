@@ -73,10 +73,11 @@ export interface UseSwipeActionOptions {
   /**
    * 右スワイプ確定後のカードの動き。
    *  - 'spring': 静止位置へ戻す（既定）。カードがその場に残る操作に使う。
-   *  - 'fly'   : そのまま右へ抜けさせる。カードが一覧から消える操作に使う。
-   * `prefers-reduced-motion: reduce` のときは 'fly' でも即座に静止位置へ戻す。
+   *  - 'hold'  : 指を離した位置で止める。続きの動き（吸い込み）を呼び出し側が受け持つ操作に使う。
+   *              戻すときは close() を呼ぶ。
+   * `prefers-reduced-motion: reduce` のときは 'hold' でも即座に静止位置へ戻す。
    */
-  commitRightBehavior?: 'spring' | 'fly';
+  commitRightBehavior?: 'spring' | 'hold';
   /** 左スワイプで開くアクションパネルの幅(px)。0 なら左方向へは動かさない。 */
   leftPanelWidth?: number;
   /** 無効化（@dnd-kit のドラッグ中など）。true の間は開いていれば閉じる。 */
@@ -128,6 +129,8 @@ export function useSwipeAction({
   cfg.current = { onCommitRight, commitRightBehavior, leftPanelWidth, disabled };
 
   const offsetRef = useRef(0);
+  // 'hold' で止めている間か。close() 以外では動かさない。
+  const heldRef = useRef(false);
   // armed / direction は touchmove の中で「変化した瞬間」だけ拾いたいので ref を正とし、state へ写す。
   const armedRef = useRef(false);
   const directionRef = useRef<'left' | 'right' | null>(null);
@@ -186,6 +189,7 @@ export function useSwipeAction({
 
   const close = useCallback(
     (animate = true) => {
+      heldRef.current = false;
       const wasMoved = offsetRef.current !== 0;
       // 既に静止位置なら transition を張らない。値が変わらないと transitionend が飛ばず、
       // transform="translateX(0px)" が残って内側の fixed 要素の containing block が変わる。
@@ -251,7 +255,7 @@ export function useSwipeAction({
   useEffect(() => {
     const onOther = (e: Event) => {
       if ((e as CustomEvent<number>).detail === instanceId.current) return;
-      if (offsetRef.current !== 0) close();
+      if (offsetRef.current !== 0 && !heldRef.current) close();
     };
     window.addEventListener(SWIPE_OPEN_EVENT, onOther);
     return () => window.removeEventListener(SWIPE_OPEN_EVENT, onOther);
@@ -259,7 +263,7 @@ export function useSwipeAction({
 
   // ドラッグ並べ替えが始まった等で無効化されたら畳む。
   useEffect(() => {
-    if (disabled && offsetRef.current !== 0) close();
+    if (disabled && offsetRef.current !== 0 && !heldRef.current) close();
   }, [disabled, close]);
 
   useEffect(() => {
@@ -282,7 +286,7 @@ export function useSwipeAction({
     const onStart = (e: TouchEvent) => {
       reset();
       // マルチタッチ（ピンチ等）は扱わない。
-      if (cfg.current.disabled || e.touches.length !== 1) {
+      if (cfg.current.disabled || heldRef.current || e.touches.length !== 1) {
         lock = 'y';
         return;
       }
@@ -363,7 +367,7 @@ export function useSwipeAction({
       const offset = offsetRef.current;
 
       if (onCommitRight && offset > width * COMMIT_RATIO) {
-        if (commitRightBehavior === 'fly') flyOut('right');
+        if (commitRightBehavior === 'hold' && !prefersReducedMotion()) heldRef.current = true;
         else close();
         onCommitRight();
         return;
@@ -387,7 +391,7 @@ export function useSwipeAction({
       root.removeEventListener('touchend', onEnd);
       root.removeEventListener('touchcancel', onEnd);
     };
-  }, [applyOffset, close, flyOut, setArmedSynced]);
+  }, [applyOffset, close, setArmedSynced]);
 
   return { rootRef, surfaceRef, visible, direction, armed, opened, close, flyOut };
 }

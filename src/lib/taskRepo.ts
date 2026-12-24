@@ -8,7 +8,7 @@ import {
 } from './recurrence';
 import { ensurePushedFrom, scheduleSync } from './sync';
 import { isListedRow, taskOrderKey } from './sort';
-import { emitCompletion, type CompletionEvent } from './completionEvents';
+import { emitCompletion, holdDeparture, type CompletionEvent } from './completionEvents';
 import { normalizeColor } from './taskColors';
 import { projectNameError } from './validation';
 import { migrateProjectState } from './projectExpansion';
@@ -452,6 +452,7 @@ async function markCompleted(task: Task, now: number): Promise<Task> {
 export async function completeTask(id: string): Promise<Task> {
   let result: Task = null as unknown as Task;
   let before: Task | null = null;
+  const release = holdDeparture(id);
   await db.transaction('rw', db.tasks, db.completions, async () => {
     const existing = await db.tasks.get(id);
     if (!existing) throw new Error(`Task ${id} not found`);
@@ -462,10 +463,15 @@ export async function completeTask(id: string): Promise<Task> {
     }
     result = await markCompleted(existing, Date.now());
     before = existing;
+  }).catch((err) => {
+    release();
+    throw err;
   });
   if (before) {
     scheduleSync();
     emitCompletion({ before, after: result });
+  } else {
+    release();
   }
   return result;
 }
@@ -544,6 +550,7 @@ export async function toggleSubtask(taskId: string, subtaskId: string): Promise<
   let result: Task | null = null;
   // この操作で完了になったときだけ入る（知らせ用）。
   let completion: CompletionEvent | null = null;
+  const release = holdDeparture(taskId);
   await db.transaction('rw', db.tasks, db.completions, async () => {
     const existing = await db.tasks.get(taskId);
     if (!existing) return;
@@ -571,9 +578,13 @@ export async function toggleSubtask(taskId: string, subtaskId: string): Promise<
 
     await db.tasks.put(updated);
     result = updated;
+  }).catch((err) => {
+    release();
+    throw err;
   });
   if (result) scheduleSync();
   if (completion) emitCompletion(completion);
+  else release();
   return result;
 }
 
@@ -736,6 +747,7 @@ async function removeLatestCompletion(taskId: string): Promise<void> {
 export async function setQuantitativeValue(id: string, value: number): Promise<Task | null> {
   let task: Task | null = null;
   let completion: CompletionEvent | null = null;
+  const release = holdDeparture(id);
   await db.transaction('rw', db.tasks, db.completions, async () => {
     const existing = await db.tasks.get(id);
     if (!existing || existing.type !== 'quantitative' || existing.target_value === null) return;
@@ -757,9 +769,13 @@ export async function setQuantitativeValue(id: string, value: number): Promise<T
       // 完了が退いたなら完了ログも対にして取り下げる（project_knowledge/modules/frontend.md の 4 経路のひとつ）。
       if (revived) await removeLatestCompletion(id);
     }
+  }).catch((err) => {
+    release();
+    throw err;
   });
   if (task) scheduleSync();
   if (completion) emitCompletion(completion);
+  else release();
   return task;
 }
 

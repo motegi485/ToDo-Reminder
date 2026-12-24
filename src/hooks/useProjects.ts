@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '@/lib/db';
-import { compareProjectGroups } from '@/lib/sort';
+import { compareProjectGroups, isDepartingRow } from '@/lib/sort';
 import { useSortOrder } from '@/hooks/useSortOrder';
 import { isMemo, type SortOrder, type Task } from '@/types';
 
@@ -23,23 +23,35 @@ interface GroupMeta {
   name: string | null;
   tasks: Task[];
   remaining: number;
+  /** 完了にした直後で、まだ一覧に残っている行の数。 */
+  departing: number;
   oldestCreatedAt: number;
 }
 
-function buildGroups(tasks: Task[]): GroupMeta[] {
+const NO_DEPARTURES: ReadonlySet<string> = new Set();
+
+function buildGroups(tasks: Task[], departures: ReadonlySet<string>): GroupMeta[] {
   const map = new Map<string | null, GroupMeta>();
   for (const t of tasks) {
     if (t.status === 'deleted') continue;
     const key = t.project_name;
     let g = map.get(key);
     if (!g) {
-      g = { key, name: t.project_name, tasks: [], remaining: 0, oldestCreatedAt: t.created_at };
+      g = {
+        key,
+        name: t.project_name,
+        tasks: [],
+        remaining: 0,
+        departing: 0,
+        oldestCreatedAt: t.created_at,
+      };
       map.set(key, g);
     }
     // メモは完了の概念を持たず常に active なので、「未完了件数」には数えない。
     // ここを数えてしまうと、未完了タスクが 0 のプロジェクトでもチップやヘッダーが
     // 「未完了 N件」と表示してしまう。
     if (t.status === 'active' && !isMemo(t)) g.remaining++;
+    if (isDepartingRow(t, departures)) g.departing++;
     if (t.created_at < g.oldestCreatedAt) g.oldestCreatedAt = t.created_at;
     g.tasks.push(t);
   }
@@ -60,7 +72,13 @@ function sortGroupsStably(
       if (a.name === null && b.name === null) return 0;
       return a.name === null ? 1 : -1;
     }
-    const primary = compareProjectGroups(a, b, order);
+    // 並びの件数には、退場中の行も数える。数えないと、件数順の設定で完了にした瞬間に
+    // グループごと入れ替わり、チェックを見せている途中のカードが動いてしまう。
+    const primary = compareProjectGroups(
+      { ...a, remaining: a.remaining + a.departing },
+      { ...b, remaining: b.remaining + b.departing },
+      order,
+    );
     if (primary !== 0) return primary;
     const posA = prevIndex.get(a.key);
     const posB = prevIndex.get(b.key);
@@ -74,13 +92,17 @@ function sortGroupsStably(
 /**
  * undefined は「IndexedDB からの読込中」。呼び出し側は空配列（本当にタスクが無い）と
  * 区別し、読込中に EmptyState を一瞬表示しないようにする。
+ *
+ * departures は、完了にした直後でまだ一覧に残しておく行の id（completionEvents.ts）。
  */
-export function useProjectGroups(): ProjectGroupData[] | undefined {
+export function useProjectGroups(
+  departures: ReadonlySet<string> = NO_DEPARTURES,
+): ProjectGroupData[] | undefined {
   const tasks = useLiveQuery(() => db.tasks.where('status').notEqual('deleted').toArray(), []);
   const { value: order } = useSortOrder();
   const prevOrderRef = useRef<Array<string | null>>([]);
 
-  const groups = sortGroupsStably(buildGroups(tasks ?? []), order, prevOrderRef.current);
+  const groups = sortGroupsStably(buildGroups(tasks ?? [], departures), order, prevOrderRef.current);
 
   useEffect(() => {
     if (tasks !== undefined) prevOrderRef.current = groups.map((g) => g.key);

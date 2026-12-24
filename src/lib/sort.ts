@@ -50,7 +50,16 @@ export function isListedRow(t: Task): boolean {
  * プロジェクト内の一覧の行と表示順。
  * effective（sort_order ?? created_at）の降順。手動ドラッグで並べ替え可能、
  * 新規タスクは常に最上部（createTask が最大 effective より大きい値を割り当てる）。
+ *
+ * departures（completionEvents.ts）にある行は、完了になっても「退場中」として同じ位置に残す。
  */
-export function sortTasksInGroup(tasks: Task[]): Task[] {
-  return tasks.filter(isListedRow).sort((a, b) => taskOrderKey(b) - taskOrderKey(a));
+export function sortTasksInGroup(tasks: Task[], departures: ReadonlySet<string>): Task[] {
+  return tasks
+    .filter((t) => isListedRow(t) || isDepartingRow(t, departures))
+    .sort((a, b) => taskOrderKey(b) - taskOrderKey(a));
+}
+
+/** この端末の操作で完了になり、まだ一覧から外れていない行か。 */
+export function isDepartingRow(t: Task, departures: ReadonlySet<string>): boolean {
+  return t.kind == null && t.status === 'completed' && departures.has(t.id);
 }

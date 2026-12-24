@@ -7,6 +7,7 @@ import { fireDueLocalNotifications } from '@/lib/offlineNotify';
 import { subscribePush } from '@/lib/notifyClient';
 import { reviveRecurringTasks, undoCompletion } from '@/lib/taskRepo';
 import { subscribeCompletions } from '@/lib/completionEvents';
+import { cancelFlight } from '@/lib/completionFlight';
 import { runSync } from '@/lib/sync';
 import { CONSTANTS } from '@/lib/constants';
 import ListPage from '@/pages/ListPage';
@@ -118,6 +119,8 @@ export default function App() {
                 .then((restored) => {
                   // 完了の後に行が変わっていた（同期の取り込み、アーカイブなど）ときは戻さない。
                   if (!restored) showToast('元に戻せませんでした（完了の後に変更されています）', 'warn');
+                  // 吸い込みの途中なら写しを消す（カードは一覧の元の位置に戻る）。
+                  else cancelFlight(after.id);
                 })
                 .catch(() => showToast('保存に失敗しました', 'error')),
           },

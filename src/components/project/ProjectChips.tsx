@@ -38,7 +38,10 @@ export function ProjectChips({ groups, selected, onSelect }: Props) {
   };
 
   return (
-    <div className="sticky top-0 z-10 -mx-4 px-4 bg-slate-50 dark:bg-slate-950 py-2">
+    <div
+      data-flip-id="chips"
+      className="sticky top-0 z-10 -mx-4 px-4 bg-slate-50 dark:bg-slate-950 py-2"
+    >
       <div className="flex items-center gap-2 overflow-x-auto scrollbar-hide">
         <button
           type="button"
