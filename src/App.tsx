@@ -41,6 +41,9 @@ export default function App() {
     let lastVisibleSyncAt = 0;
     const syncThenRun = () => {
       if (!navigator.onLine || !import.meta.env.VITE_API_URL) {
+        // オフラインで開いた回も、照合の要求だけは立てておく（同期そのものは走らない）。
+        // 立てないと、つながった後の同期が差分だけになり、サーバーの掃除で消えた行が残る。
+        if (import.meta.env.VITE_API_URL) void runSync({ reconcile: true }).catch(() => {});
         run();
         return;
       }
@@ -111,7 +114,12 @@ export default function App() {
           action: {
             label: '元に戻す',
             onAction: () =>
-              void undoCompletion(before, after).catch(() => showToast('保存に失敗しました', 'error')),
+              void undoCompletion(before, after)
+                .then((restored) => {
+                  // 完了の後に行が変わっていた（同期の取り込み、アーカイブなど）ときは戻さない。
+                  if (!restored) showToast('元に戻せませんでした（完了の後に変更されています）', 'warn');
+                })
+                .catch(() => showToast('保存に失敗しました', 'error')),
           },
         });
       }),

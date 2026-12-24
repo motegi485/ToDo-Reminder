@@ -485,6 +485,8 @@ export async function undoCompletion(before: Task, after: Task): Promise<Task | 
     if (!existing || existing.updated_at !== after.updated_at) return;
     const task: Task = {
       ...before,
+      // 通知が出ている間に同期コードを切り替えても、行を前のコードの名義に戻さない。
+      sync_code: existing.sync_code,
       // 完了前の行にキーが無くても null を明示する。省略すると、完了時に送った値が
       // サーバーに残る（I-17）。
       completed_at: before.completed_at ?? null,
